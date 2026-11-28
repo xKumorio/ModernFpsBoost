@@ -40,41 +40,74 @@ static void WINAPI hkSleep(DWORD ms)
 	SleepFromCaller(ms, (BYTE *)_ReturnAddress());
 }
 
-// ---- BASS_ChannelPlay on a worker thread
+// ---- BASS_ChannelPlay + BASS_Set3DPosition / BASS_Apply3D on a worker thread
+
+struct BassVec3 { float x, y, z; };
 
 static BOOL(WINAPI *oChannelPlay)(DWORD handle, BOOL restart);
 static BOOL(WINAPI *oChannelStop)(DWORD handle);
 static BOOL(WINAPI *oChannelPause)(DWORD handle);
 static BOOL(WINAPI *oStreamFree)(DWORD handle);
 static DWORD(WINAPI *oChannelIsActive)(DWORD handle);
+static BOOL(WINAPI *oSet3DPosition)(const BassVec3 *pos, const BassVec3 *vel, const BassVec3 *front, const BassVec3 *top);
+static void(WINAPI *oApply3D)();
+static BOOL(WINAPI *oBassFree)();
 
 struct QueuedPlay {
 	DWORD handle;
 	BOOL restart;
 };
+struct Pending3D {
+	bool hasPos, hasVel, hasFront, hasTop;
+	bool needApply;
+	BassVec3 pos, vel, front, top;
+};
 static CRITICAL_SECTION g_playLock;
 static QueuedPlay g_plays[64];
 static int g_playN;
 static volatile DWORD g_playingNow; // the channel the worker is starting right now
+static volatile LONG  g_workerBusy3D;
+static Pending3D g_pending3D;
 static HANDLE g_playEvent;
-static DWORD g_queued;
+static DWORD g_queued, g_queued3D;
 
 static DWORD WINAPI PlayThread(LPVOID)
 {
 	for (;;) {
 		WaitForSingleObject(g_playEvent, INFINITE);
 		for (;;) {
+			QueuedPlay play = {};
+			bool havePlay = false;
+			Pending3D p3d = {};
+			bool have3d = false;
 			EnterCriticalSection(&g_playLock);
-			if (!g_playN) {
-				LeaveCriticalSection(&g_playLock);
-				break;
+			if (g_playN > 0) {
+				play = g_plays[0];
+				memmove(g_plays, g_plays + 1, --g_playN * sizeof(QueuedPlay));
+				g_playingNow = play.handle;
+				havePlay = true;
+			} else if (g_pending3D.hasPos || g_pending3D.hasVel || g_pending3D.hasFront ||
+			           g_pending3D.hasTop || g_pending3D.needApply) {
+				p3d = g_pending3D;
+				g_pending3D = {};
+				InterlockedExchange(&g_workerBusy3D, 1);
+				have3d = true;
 			}
-			QueuedPlay play = g_plays[0];
-			memmove(g_plays, g_plays + 1, --g_playN * sizeof(QueuedPlay));
-			g_playingNow = play.handle;
 			LeaveCriticalSection(&g_playLock);
-			oChannelPlay(play.handle, play.restart);
-			g_playingNow = 0;
+			if (!havePlay && !have3d) break;
+			if (havePlay) {
+				oChannelPlay(play.handle, play.restart);
+				g_playingNow = 0;
+			} else {
+				if (oSet3DPosition && (p3d.hasPos || p3d.hasVel || p3d.hasFront || p3d.hasTop)) {
+					oSet3DPosition(p3d.hasPos ? &p3d.pos : nullptr,
+					               p3d.hasVel ? &p3d.vel : nullptr,
+					               p3d.hasFront ? &p3d.front : nullptr,
+					               p3d.hasTop ? &p3d.top : nullptr);
+				}
+				if (oApply3D && p3d.needApply) oApply3D();
+				InterlockedExchange(&g_workerBusy3D, 0);
+			}
 		}
 	}
 }
@@ -140,6 +173,44 @@ static DWORD WINAPI hkChannelIsActive(DWORD handle)
 	return oChannelIsActive(handle);
 }
 
+static BOOL WINAPI hkSet3DPosition(const BassVec3 *pos, const BassVec3 *vel, const BassVec3 *front, const BassVec3 *top)
+{
+	if (GetCurrentThreadId() == g_mainThread && oSet3DPosition) {
+		EnterCriticalSection(&g_playLock);
+		if (pos)   { g_pending3D.pos = *pos;     g_pending3D.hasPos = true; }
+		if (vel)   { g_pending3D.vel = *vel;     g_pending3D.hasVel = true; }
+		if (front) { g_pending3D.front = *front; g_pending3D.hasFront = true; }
+		if (top)   { g_pending3D.top = *top;     g_pending3D.hasTop = true; }
+		LeaveCriticalSection(&g_playLock);
+		g_queued3D++;
+		if (!oApply3D) SetEvent(g_playEvent);
+		return TRUE;
+	}
+	return oSet3DPosition ? oSet3DPosition(pos, vel, front, top) : FALSE;
+}
+
+static void WINAPI hkApply3D()
+{
+	if (GetCurrentThreadId() == g_mainThread && oApply3D) {
+		EnterCriticalSection(&g_playLock);
+		g_pending3D.needApply = true;
+		LeaveCriticalSection(&g_playLock);
+		SetEvent(g_playEvent);
+		return;
+	}
+	if (oApply3D) oApply3D();
+}
+
+static BOOL WINAPI hkBassFree()
+{
+	EnterCriticalSection(&g_playLock);
+	g_playN = 0;
+	g_pending3D = {};
+	LeaveCriticalSection(&g_playLock);
+	while (g_playingNow || InterlockedCompareExchange(&g_workerBusy3D, 0, 0)) SwitchToThread();
+	return oBassFree ? oBassFree() : TRUE;
+}
+
 static void PlayOffTheGameThread()
 {
 	HMODULE ml = GetModuleHandleA("MoonLoader.asi");
@@ -154,17 +225,24 @@ static void PlayOffTheGameThread()
 		Log("AudioSleepFix: MoonLoader's BASS imports were not found - sounds start on the game thread as before");
 		return;
 	}
+	PatchIat(ml, "bass.dll", "BASS_Free", (void *)hkBassFree, (void **)&oBassFree);
 	HANDLE thread = CreateThread(nullptr, 0, PlayThread, nullptr, 0, nullptr);
 	if (!thread) return;
 	CloseHandle(thread);
 	if (PatchIat(ml, "bass.dll", "BASS_ChannelPlay", (void *)hkChannelPlay, (void **)&oChannelPlay))
 		Log("AudioSleepFix: script sounds are started off the game thread");
+	bool off3d = PatchIat(ml, "bass.dll", "BASS_Set3DPosition", (void *)hkSet3DPosition, (void **)&oSet3DPosition);
+	if (off3d) {
+		PatchIat(ml, "bass.dll", "BASS_Apply3D", (void *)hkApply3D, (void **)&oApply3D);
+		Log("AudioSleepFix: MoonLoader BASS 3D listener updates offloaded off the game thread");
+	}
 }
 
 static void Report(std::string &out, double secs)
 {
-	if (g_queued) Appendf(out, Tr("AudioSleepFix: звуков скриптов %.1f/с запущено вне потока игры\n", "AudioSleepFix: %.1f script sounds/s started off main thread\n"), g_queued / secs);
-	g_queued = 0;
+	if (g_queued || g_queued3D)
+		Appendf(out, Tr("AudioSleepFix: звуков скриптов %.1f/с, 3D-обновлений %.0f/с вынесено вне потока игры\n", "AudioSleepFix: %.1f script sounds/s, %.0f 3D updates/s offloaded off main thread\n"), g_queued / secs, g_queued3D / secs);
+	g_queued = g_queued3D = 0;
 }
 
 static bool Apply(BYTE *)

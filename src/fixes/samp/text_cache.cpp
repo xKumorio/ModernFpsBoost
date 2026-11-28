@@ -16,6 +16,7 @@
 // The font vtable is d3dx9_25's, shared by every font made with it, so all D3DX text of the process
 // goes through here; it is found via SA-MP's CFonts (samp+0x21A0FC, +8 = the shadow font).
 
+#include <algorithm>
 #include <intrin.h>
 #include <stdlib.h>
 #include <string>
@@ -47,7 +48,10 @@ struct DrawOp {
 struct Entry {
 	std::vector<DrawOp> ops;
 	LONG W, H;
-	INT  retRel; // DrawText return value minus (y0 - rect.top)
+	LONG relX0, relY0; // recorded (x0 - in.left, y0 - in.top) for exact clipped+aligned invariance
+	INT  retRel;       // DrawText return value minus (y0 - rect.top)
+	uint32_t lastUse;
+	bool verified;
 };
 
 // Keys are a 24-byte header + the text. std::hash walks them a byte at a time (FNV-1a) and a miss
@@ -111,6 +115,8 @@ static DWORD g_bypassWhy[7]; // disabled/bad args, no sprite available, clipped+
 // out uncacheable are drawn directly from then on.
 static std::unordered_set<std::string, KeyHash> g_seen, g_noCache;
 static unsigned g_hitCounter;
+static uint32_t g_useSeq;
+static DWORD    g_lastCheckFrame;
 static const size_t kMaxEntries = 16384;
 static const int    kMaxChars = 1024;
 
@@ -237,6 +243,33 @@ static void PurgeFont(void *font)
 	g_fontKeys.erase(it);
 }
 
+static void EvictOldestQuarter()
+{
+	if (g_cache.size() < 64) return;
+	std::vector<uint32_t> ages;
+	ages.reserve(g_cache.size());
+	for (const auto &kv : g_cache) ages.push_back(kv.second.lastUse);
+	const size_t cutIdx = ages.size() / 4;
+	std::nth_element(ages.begin(), ages.begin() + cutIdx, ages.end());
+	const uint32_t cutoff = ages[cutIdx];
+	memset(g_l1, 0, sizeof(g_l1));
+	for (auto it = g_cache.begin(); it != g_cache.end(); ) {
+		if (it->second.lastUse <= cutoff) it = g_cache.erase(it);
+		else ++it;
+	}
+	for (auto &fk : g_fontKeys) {
+		auto &vec = fk.second;
+		size_t out = 0;
+		for (size_t i = 0; i < vec.size(); ++i) {
+			if (g_cache.find(vec[i]) != g_cache.end()) {
+				if (out != i) vec[out] = std::move(vec[i]);
+				++out;
+			}
+		}
+		vec.resize(out);
+	}
+}
+
 // Text block origin exactly as d3dx9_25 CFont::DrawTextAW computes it (0x2EC5E):
 // DT_CENTER x0 = (R - W + L) / 2, DT_RIGHT x0 = R - W, else L; same vertically; RTL flips DT_RIGHT.
 static void Origin(DWORD fmt, const RECT &r, LONG W, LONG H, LONG &x0, LONG &y0)
@@ -308,11 +341,7 @@ static INT CachedDrawText(Orig orig, void *font, void *sprite, const Ch *str, IN
 		own = *(void **)((BYTE *)font + 0xC);
 		if (!own) return passthrough();
 	}
-	// Clipped text that is not left/top aligned: the clip rect and the block origin can move by different
-	// amounts (rounding of the centering), so the recorded layout would not be translation invariant.
-	reason = 2;
-	if (!calc && !(fmt & DT_NOCLIP) && (fmt & (DT_CENTER | DT_RIGHT | DT_VCENTER | DT_BOTTOM)))
-		return passthrough();
+	const bool clippedAligned = !calc && !(fmt & DT_NOCLIP) && (fmt & (DT_CENTER | DT_RIGHT | DT_VCENTER | DT_BOTTOM));
 	reason = 3;
 	// d3dx stores glyph positions as float(int) + 0.5*size; beyond 2^21 the .5 no longer fits, so far
 	// off-screen draws (SA-MP projects labels behind the camera to huge coordinates) are not translation
@@ -365,11 +394,27 @@ static INT CachedDrawText(Orig orig, void *font, void *sprite, const Ch *str, IN
 		Entry &e = *foundEntry;
 		LONG x0, y0;
 		Origin(fmt, in, e.W, e.H, x0, y0);
+		// For clipped+aligned text (e.g. SetObjectMaterialText signs & dialogs), verify that the relative
+		// offset between clip rect and text block origin matches the recorded entry bit-for-bit!
+		if (clippedAligned && ((x0 - in.left) != e.relX0 || (y0 - in.top) != e.relY0)) {
+			reason = 2;
+			return passthrough();
+		}
+		e.lastUse = ++g_useSeq;
 		const RECT out = { x0, y0, x0 + e.W, y0 + e.H };
 		const INT ret = (y0 - in.top) + e.retRel;
 		const float dx = (float)x0, dy = (float)y0;
 
-		bool check = g_verifyAll || (g_checkEvery > 0 && ++g_hitCounter % (unsigned)g_checkEvery == 0);
+		bool check = g_verifyAll;
+		if (!check && g_checkEvery > 0 && ++g_hitCounter % (unsigned)g_checkEvery == 0) {
+			const DWORD curFrame = *(const DWORD *)kFrameCounter;
+			// Limit verification to at most 1 TextShaping.dll re-check per frame and check already-verified
+			// entries 16x less often so verification bursts never cause 1% low frametime spikes.
+			if (curFrame != g_lastCheckFrame && (!e.verified || (g_hitCounter % (unsigned)(g_checkEvery * 16) == 0))) {
+				check = true;
+				g_lastCheckFrame = curFrame;
+			}
+		}
 		if (check) {
 			g_checks++;
 			std::vector<DrawOp> ops;
@@ -394,6 +439,7 @@ static INT CachedDrawText(Orig orig, void *font, void *sprite, const Ch *str, IN
 				}
 				return orig(font, sprite, str, count, rc, fmt, color);
 			}
+			e.verified = true;
 		}
 
 		g_hits++;
@@ -425,23 +471,32 @@ static INT CachedDrawText(Orig orig, void *font, void *sprite, const Ch *str, IN
 		return passthrough();
 	}
 
-	// miss: measure the block (DT_CALCRECT gives its origin and size), then draw for real while recording
+	// miss: for left/top-aligned non-calc draws, origin is always (in.left, in.top) — skip the extra
+	// DT_CALCRECT pass to cut TextShaping.dll work in HALF on every chat/kill-list/HUD miss!
 	g_misses++;
-	Entry e;
+	Entry e = {};
+	const bool needMeasure = calc || (fmt & (DT_CENTER | DT_RIGHT | DT_VCENTER | DT_BOTTOM | DT_RTLREADING)) != 0;
+	LONG x0 = in.left, y0 = in.top;
+	bool cacheable = true;
+	INT mret = 0;
 	RECT m = in;
-	INT mret = orig(font, nullptr, str, count, &m, fmt | DT_CALCRECT, color);
-	if (mret == 0) {
-		if (g_noCache.size() >= kMaxEntries) g_noCache.clear();
-		g_noCache.insert(g_key);
-		if (!calc) return orig(font, sprite, str, count, rc, fmt, color);
-		*rc = m;
-		return mret;
+	if (needMeasure) {
+		mret = orig(font, nullptr, str, count, &m, fmt | DT_CALCRECT, color);
+		if (mret == 0) {
+			if (g_noCache.size() >= kMaxEntries) g_noCache.clear();
+			g_noCache.insert(g_key);
+			if (!calc) return orig(font, sprite, str, count, rc, fmt, color);
+			*rc = m;
+			return mret;
+		}
+		e.W = m.right - m.left;
+		e.H = m.bottom - m.top;
+		Origin(fmt, in, e.W, e.H, x0, y0);
+		cacheable = x0 == m.left && y0 == m.top && mret == (y0 - in.top) + e.H;
 	}
-	e.W = m.right - m.left;
-	e.H = m.bottom - m.top;
-	LONG x0, y0;
-	Origin(fmt, in, e.W, e.H, x0, y0);
-	bool cacheable = x0 == m.left && y0 == m.top && mret == (y0 - in.top) + e.H;
+	e.relX0 = x0 - in.left;
+	e.relY0 = y0 - in.top;
+	e.lastUse = ++g_useSeq;
 
 	INT ret;
 	if (calc) {
@@ -454,7 +509,7 @@ static INT CachedDrawText(Orig orig, void *font, void *sprite, const Ch *str, IN
 			return orig(font, sprite, str, count, rc, fmt, color);
 		ret = orig(font, &rec, str, count, rc, fmt, color);
 		if (own) ((HRESULT(__stdcall *)(void *))svt[SPR_END])(own);
-		if (rec.unsupported || memcmp(&in, rc, sizeof(RECT)))
+		if (ret == 0 || rec.unsupported || memcmp(&in, rc, sizeof(RECT)))
 			cacheable = false;
 	}
 	if (!cacheable) {
@@ -468,7 +523,7 @@ static INT CachedDrawText(Orig orig, void *font, void *sprite, const Ch *str, IN
 		op.pos.y -= (float)y0;
 	}
 	if (g_cache.size() >= kMaxEntries)
-		Purge("full");
+		EvictOldestQuarter();
 	g_fontKeys[font].push_back(g_key);
 	g_cache.emplace(g_key, std::move(e));
 	return ret;

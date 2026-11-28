@@ -14,7 +14,12 @@
 
 typedef void(__thiscall *ProcessMatText_t)(BYTE *obj);
 static ProcessMatText_t oProcessMatText;
-static unsigned g_calls, g_skipped;
+static unsigned g_calls, g_skipped, g_deferred;
+static LONGLONG g_qpcFreq;
+static LONGLONG g_budgetTicks;
+static DWORD    g_budgetFrame;
+static LONGLONG g_frameTicks;
+static int      g_frameCreated;
 
 static void __fastcall hkProcessMaterialText(BYTE *obj, void *)
 {
@@ -37,7 +42,25 @@ static void __fastcall hkProcessMaterialText(BYTE *obj, void *)
 	}
 
 	if (_mm_movemask_epi8(hit)) {
+		// Spread multi-sign material text creation bursts across consecutive frames (1.5 ms budget,
+		// always allowing at least 1 object per frame) so streaming into a mapped district with
+		// 10+ SetObjectMaterialText signs never causes a 15-30 ms frame-time spike.
+		const DWORD frame = *(const DWORD *)kFrameCounter;
+		if (frame != g_budgetFrame) {
+			g_budgetFrame = frame;
+			g_frameTicks = 0;
+			g_frameCreated = 0;
+		}
+		if (g_frameCreated > 0 && g_budgetTicks > 0 && g_frameTicks >= g_budgetTicks) {
+			g_deferred++;
+			return;
+		}
+		LARGE_INTEGER t0 = {}, t1 = {};
+		QueryPerformanceCounter(&t0);
 		oProcessMatText(obj);
+		QueryPerformanceCounter(&t1);
+		g_frameTicks += (t1.QuadPart - t0.QuadPart);
+		g_frameCreated++;
 		return;
 	}
 	g_skipped++;
@@ -45,6 +68,11 @@ static void __fastcall hkProcessMaterialText(BYTE *obj, void *)
 
 static bool Apply(BYTE *)
 {
+	LARGE_INTEGER f = {};
+	QueryPerformanceFrequency(&f);
+	g_qpcFreq = f.QuadPart ? f.QuadPart : 10000000LL;
+	g_budgetTicks = (g_qpcFreq * 15) / 10000; // 1.5 ms per-frame creation budget
+
 	BYTE *callSite = SampAt(S_OBJ_MATTEXT_SITE);
 	BYTE *target   = SampAt(S_OBJ_MATTEXT_FN);
 	if (!callSite || !target || !IsCallTo(callSite, (DWORD)target)) {
@@ -65,7 +93,7 @@ static bool Apply(BYTE *)
 	size_t sizes[] = { 4 };
 	g_fixObjectMatTextFast.active = PatchMainThread(addrs, data, sizes, 1);
 	Log(g_fixObjectMatTextFast.active
-	        ? "ObjectMatTextFast: SSE2 fast-path for CObject::CreateMaterialTextTextures (%s)"
+	        ? "ObjectMatTextFast: SSE2 fast-path + 1.5ms/frame burst budget for CObject::CreateMaterialTextTextures (%s)"
 	        : "ObjectMatTextFast: patch failed",
 	    SampVersionName());
 	return true;
@@ -74,8 +102,8 @@ static bool Apply(BYTE *)
 static void Report(std::string &out, double secs)
 {
 	if (g_calls)
-		Appendf(out, Tr("ObjectMatTextFast: пропущено %.0f%% из %.0f проверок/с\n", "ObjectMatTextFast: skipped %.0f%% of %.0f scans/s\n"), 100.0 * g_skipped / g_calls, g_calls / secs);
-	g_calls = g_skipped = 0;
+		Appendf(out, Tr("ObjectMatTextFast: пропущено %.0f%% из %.0f проверок/с, отложено пачек %.1f/с\n", "ObjectMatTextFast: skipped %.0f%% of %.0f scans/s, deferred %.1f/s\n"), 100.0 * g_skipped / g_calls, g_calls / secs, g_deferred / secs);
+	g_calls = g_skipped = g_deferred = 0;
 }
 
 Fix g_fixObjectMatTextFast = {

@@ -15,17 +15,32 @@
 
 typedef HRESULT(__stdcall *CreateFontA_t)(void *, int, UINT, UINT, UINT, BOOL, DWORD, DWORD, DWORD, DWORD, const char *, void **);
 static CreateFontA_t g_createFontA;
-struct MatFont { void *dev; int h; UINT w, weight, mips; BOOL italic; DWORD cs, op, q, pf; char face[32]; void *font; };
-static MatFont g_matFonts[64];
+struct MatFont {
+	void *dev;
+	int h;
+	UINT w, weight, mips;
+	BOOL italic;
+	DWORD cs, op, q, pf;
+	char face[32];
+	void *font;
+	uint32_t lastUse;
+};
+static constexpr int kMaxMatFonts = 256;
+static MatFont g_matFonts[kMaxMatFonts];
 static int g_matFontN;
+static uint32_t g_matFontSeq;
 
 static void FontAddRef(void *font) { ((ULONG(__stdcall *)(void *))(*(void ***)font)[1])(font); }
 static void FontRelease(void *font) { ((ULONG(__stdcall *)(void *))(*(void ***)font)[2])(font); }
 
+static inline UINT NormWeight(UINT w) { return w == 0 ? 400u : w; }
+
 void MaterialFontCachePurge()
 {
-	for (int i = 0; i < g_matFontN; i++)
+	for (int i = 0; i < g_matFontN; i++) {
 		if (g_matFonts[i].font) FontRelease(g_matFonts[i].font);
+		g_matFonts[i].font = nullptr;
+	}
 	g_matFontN = 0;
 }
 
@@ -33,19 +48,36 @@ static HRESULT __stdcall hkMatCreateFont(void *dev, int h, UINT w, UINT weight, 
 {
 	if (!face || strlen(face) >= sizeof(MatFont::face) || GetCurrentThreadId() != g_mainThread)
 		return g_createFontA(dev, h, w, weight, mips, italic, cs, op, q, pf, face, out);
+	const UINT nw = NormWeight(weight);
 	for (int i = 0; i < g_matFontN; i++) {
 		MatFont &f = g_matFonts[i];
-		if (f.dev == dev && f.h == h && f.w == w && f.weight == weight && f.mips == mips && f.italic == italic && f.cs == cs &&
-		    f.op == op && f.q == q && f.pf == pf && !strcmp(f.face, face)) {
+		if (f.dev == dev && f.h == h && f.w == w && f.weight == nw && f.mips == mips && f.italic == italic && f.cs == cs &&
+		    f.op == op && f.q == q && f.pf == pf && !_stricmp(f.face, face)) {
+			f.lastUse = ++g_matFontSeq;
 			FontAddRef(f.font); // the caller releases its reference
 			*out = f.font;
 			return S_OK;
 		}
 	}
 	HRESULT hr = g_createFontA(dev, h, w, weight, mips, italic, cs, op, q, pf, face, out);
-	if (SUCCEEDED(hr) && *out && g_matFontN < 64) {
-		MatFont &f = g_matFonts[g_matFontN++];
-		f = { dev, h, w, weight, mips, italic, cs, op, q, pf, {}, *out };
+	if (SUCCEEDED(hr) && *out) {
+		int dstIdx = g_matFontN;
+		if (dstIdx >= kMaxMatFonts) {
+			// Evict least-recently-used font instead of permanently stopping caching after 64 fonts
+			dstIdx = 0;
+			uint32_t oldest = g_matFonts[0].lastUse;
+			for (int i = 1; i < kMaxMatFonts; i++) {
+				if (g_matFonts[i].lastUse < oldest) {
+					oldest = g_matFonts[i].lastUse;
+					dstIdx = i;
+				}
+			}
+			if (g_matFonts[dstIdx].font) FontRelease(g_matFonts[dstIdx].font);
+		} else {
+			g_matFontN++;
+		}
+		MatFont &f = g_matFonts[dstIdx];
+		f = { dev, h, w, nw, mips, italic, cs, op, q, pf, {}, *out, ++g_matFontSeq };
 		strcpy_s(f.face, face);
 		FontAddRef(f.font); // the cache's own reference
 	}
