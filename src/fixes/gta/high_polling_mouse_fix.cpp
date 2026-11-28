@@ -38,8 +38,11 @@ constexpr int      kMaxSlots = 8;
 constexpr int      kMouseButtons = 5;
 constexpr UINT_PTR kMaintTimerId = 1;
 constexpr UINT     kMaintTimerMs = 1000;
-constexpr LONGLONG kCursorPostUs = 2000; // 500 Hz max legacy WM_MOUSEMOVE synthesis
+constexpr UINT     kMsgSyncTarget = WM_APP + 1;
+constexpr LONGLONG kCursorPostUs = 4000; // 250 Hz max legacy WM_MOUSEMOVE synthesis when cursor is visible
 constexpr LONGLONG kFgCheckUs    = 32000;
+static const DWORD kGtaMainHwndPtr = 0x00C97C1C; // RsGlobal.ps->window (GTA:SA 1.0 US)
+static const DWORD kGtaMenuActive  = 0x00BA67A4; // FrontEndMenuManager.m_bMenuActive
 static const wchar_t kRawClassName[] = L"ModernFpsBoostRawMouse";
 static const wchar_t kNvOverlayClass[] = L"{F54CC444-0903-46F8-AF1E-105BE5E18F46}";
 
@@ -65,6 +68,8 @@ static volatile LONG g_packetsTotal = 0;
 
 // Accessed strictly on RawInputThread:
 static bool     g_legacySuppressed = false;
+static bool     g_loggedSuppressOn = false;
+static bool     g_loggedRegFail = false;
 static bool     g_isForeground = false;
 static LONGLONG g_lastFgQpc = 0;
 static bool     g_haveAbs = false;
@@ -119,10 +124,16 @@ static void SetTargetHwnd(HWND w)
 	if (!w || !IsWindow(w)) return;
 	HWND prev = GetTargetHwnd();
 	InterlockedExchange(&g_targetHwndAtomic, (LONG)(intptr_t)w);
-	if (prev != w) {
-		g_lastPostedX = -1;
-		g_lastPostedY = -1;
-	}
+	if (prev != w && g_rawWnd)
+		PostMessageW(g_rawWnd, kMsgSyncTarget, 0, 0);
+}
+
+static void EnsureTargetHwndFallback()
+{
+	if (GetTargetHwnd()) return;
+	HWND w = nullptr;
+	if (SafeReadBytes((const void *)kGtaMainHwndPtr, &w, sizeof(w)) && w && IsWindow(w))
+		SetTargetHwnd(w);
 }
 
 static bool ShouldSuppressLegacy(HWND fg)
@@ -148,29 +159,48 @@ static bool RegisterRawMouse(HWND wnd, bool suppressLegacy)
 	rid.usUsage = 0x02;
 	rid.dwFlags = RIDEV_INPUTSINK | (suppressLegacy ? RIDEV_NOLEGACY : 0u);
 	rid.hwndTarget = wnd;
-	if (!RegisterRawInputDevices(&rid, 1, sizeof(rid)))
+	if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
+		DWORD err = GetLastError();
+		if (!g_loggedRegFail) {
+			g_loggedRegFail = true;
+			Log("HighPollingMouseFix: RegisterRawInputDevices(suppress=%d) failed err=%lu", (int)suppressLegacy, err);
+		}
 		return false;
+	}
 	g_legacySuppressed = suppressLegacy;
+	if (suppressLegacy && !g_loggedSuppressOn) {
+		g_loggedSuppressOn = true;
+		Log("HighPollingMouseFix: RIDEV_NOLEGACY active (target=0x%p)", GetTargetHwnd());
+	}
 	return true;
 }
 
 static void EnsureRawRegistration(HWND wnd)
 {
+	const bool wantSuppress = ShouldSuppressLegacy(GetForegroundWindow());
+	bool alreadyOk = false;
 	UINT count = 0;
-	if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == (UINT)-1) return;
-	if (count > 0 && count <= 32) {
+	if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) != (UINT)-1 && count > 0 && count <= 32) {
 		RAWINPUTDEVICE devs[32] = {};
 		UINT got = count;
 		if (GetRegisteredRawInputDevices(devs, &got, sizeof(RAWINPUTDEVICE)) != (UINT)-1) {
 			for (UINT i = 0; i < got; ++i) {
-				if (devs[i].usUsagePage == 0x01 && devs[i].usUsage == 0x02 && devs[i].hwndTarget != wnd) {
-					if (HeldByNvidiaOverlay(devs[i].hwndTarget))
+				if (devs[i].usUsagePage == 0x01 && devs[i].usUsage == 0x02) {
+					if (devs[i].hwndTarget == wnd) {
+						const bool hasNoLegacy = (devs[i].dwFlags & RIDEV_NOLEGACY) != 0;
+						if (hasNoLegacy == wantSuppress)
+							alreadyOk = true;
+					} else if (HeldByNvidiaOverlay(devs[i].hwndTarget)) {
 						return; // Let NVIDIA App overlay keep mouse while open
+					}
 				}
 			}
 		}
 	}
-	RegisterRawMouse(wnd, ShouldSuppressLegacy(GetForegroundWindow()));
+	if (!alreadyOk)
+		RegisterRawMouse(wnd, wantSuppress);
+	else
+		g_legacySuppressed = wantSuppress;
 }
 
 static bool CheckGameForeground()
@@ -222,6 +252,16 @@ static void PostLegacyMouseMove()
 	LONGLONG us = MicrosSince(g_lastPostQpc, &now);
 	if (g_lastPostQpc && us >= 0 && us < kCursorPostUs) return;
 	g_lastPostQpc = now;
+
+	// During 3D gameplay (cursor hidden and pause menu closed), GTA:SA reads mouse strictly from DirectInput;
+	// skip synthetic WM_MOUSEMOVE so the game thread WndProc and DINPUT8 subclass never wake up on mouse movement.
+	CURSORINFO ci = {};
+	ci.cbSize = sizeof(ci);
+	const bool cursorVisible = (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0);
+	BYTE menuActive = 0;
+	SafeReadBytes((const void *)kGtaMenuActive, &menuActive, 1);
+	if (!cursorVisible && !menuActive)
+		return;
 
 	POINT pt = {};
 	if (!ReadClientCursor(w, pt)) return;
@@ -358,6 +398,13 @@ static LRESULT CALLBACK RawWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
 	if (msg == WM_INPUT) {
 		ProcessRawHandle(reinterpret_cast<HRAWINPUT>(lp));
+		return 0;
+	}
+	if (msg == kMsgSyncTarget) {
+		g_lastPostedX = -1;
+		g_lastPostedY = -1;
+		RefreshTargetMetrics();
+		EnsureRawRegistration(wnd);
 		return 0;
 	}
 	if (msg == WM_TIMER && wp == kMaintTimerId) {
@@ -543,6 +590,7 @@ public:
 	HRESULT STDMETHODCALLTYPE Acquire() override
 	{
 		if (m_slot < 0) return m_real ? m_real->Acquire() : DIERR_GENERIC;
+		EnsureTargetHwndFallback();
 		if (!m_acquired) {
 			ResetSlot(m_slot);
 			m_acquired = true;
@@ -627,8 +675,9 @@ public:
 	HRESULT STDMETHODCALLTYPE SetCooperativeLevel(HWND hwnd, DWORD flags) override
 	{
 		SetTargetHwnd(hwnd);
-		// Keep underlying DINPUT8 device unacquired & non-exclusive so DINPUT8 never grabs 8K raw input on the game thread.
-		if (m_real) m_real->SetCooperativeLevel(hwnd, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND);
+		if (m_slot < 0)
+			return m_real ? m_real->SetCooperativeLevel(hwnd, flags) : DI_OK;
+		// Do not forward to m_real: avoids DINPUT8.dll installing its WndProc subclass on the game window for mouse.
 		(void)flags;
 		return DI_OK;
 	}
@@ -783,6 +832,14 @@ static void Apply()
 	        ? "HighPollingMouseFix: hooked GTA:SA DirectInput8Create delay-IAT (0x%08lX)"
 	        : "HighPollingMouseFix: failed to patch DirectInput8Create delay-IAT",
 	    kDelayIatDirectInput8Create);
+	// If dinput8.dll is already loaded (e.g. dinput8 ASI loader or earlier plugin), hotpatch its export now
+	// without calling LoadLibraryA under loader lock (only when no other mod hooked the delay-IAT slot).
+	if (HMODULE hm = GetModuleHandleA("dinput8.dll")) {
+		if (void *fn = (void *)GetProcAddress(hm, "DirectInput8Create")) {
+			if (cur == (void *)kDelayThunkDirectInput8Create || cur == fn)
+				TryHotpatchDInput8Export(fn);
+		}
+	}
 }
 
 static void Report(std::string &out, double secs)

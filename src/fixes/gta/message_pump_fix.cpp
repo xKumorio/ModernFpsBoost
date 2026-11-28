@@ -16,6 +16,7 @@
 static const DWORD kIatPeekMessageA = 0x8582BC;
 static const DWORD kForegroundApp   = 0x8D621C; // 1 while GTA window is focused
 static const DWORD kMenuActive      = 0xBA67A4; // 1 while ESC pause menu is open
+static const DWORD kGtaMainHwndPtr  = 0xC97C1C; // RsGlobal.ps->window
 
 static BOOL(WINAPI *oPeekMessageA)(LPMSG, HWND, UINT, UINT, UINT);
 
@@ -30,7 +31,18 @@ static unsigned g_calls, g_skipped;
 
 static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wMsgFilterMax, UINT wRemoveMsg)
 {
-	if (GetCurrentThreadId() != g_mainThread || g_intervalMs <= 0 ||
+	const DWORD tid = GetCurrentThreadId();
+	if (tid != g_mainThread) {
+		// Auto-heal g_mainThread if an external launcher/injector loaded the .asi via CreateRemoteThread.
+		HWND gw = *(HWND *)kGtaMainHwndPtr;
+		if (gw && GetWindowThreadProcessId(gw, nullptr) == tid) {
+			g_mainThread = tid;
+			Log("MessagePumpFix: adopted game window thread %lu as main thread", tid);
+		} else {
+			return oPeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
+		}
+	}
+	if (g_intervalMs <= 0 ||
 	    hWnd != nullptr || wMsgFilterMin != 0 || wMsgFilterMax != 0 || !(wRemoveMsg & PM_REMOVE))
 		return oPeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
 
