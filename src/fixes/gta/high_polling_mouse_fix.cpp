@@ -32,7 +32,27 @@ static const GUID kIidDirectInputDevice8W =
 
 typedef HRESULT(WINAPI *DirectInput8Create_t)(HINSTANCE, DWORD, REFIID, LPVOID *, LPUNKNOWN);
 static DirectInput8Create_t oDirectInput8Create = nullptr;
-static bool g_dinputHotpatched = false;
+static DirectInput8Create_t g_hotpatchOrig = nullptr;
+static volatile LONG g_dinputHotpatched = 0;
+static volatile LONG g_hotpatchedViaLdr = 0;
+static PVOID g_ldrCookie = nullptr;
+static thread_local int t_inDirectInputCreate = 0;
+
+struct LdrUnicodeString {
+	USHORT Length;
+	USHORT MaximumLength;
+	PWSTR  Buffer;
+};
+struct LdrDllLoadedData {
+	ULONG Flags;
+	const LdrUnicodeString *FullDllName;
+	const LdrUnicodeString *BaseDllName;
+	PVOID DllBase;
+	ULONG SizeOfImage;
+};
+typedef VOID(CALLBACK *LdrDllNotifyFn)(ULONG reason, const LdrDllLoadedData *data, PVOID ctx);
+typedef LONG(NTAPI *LdrRegisterDllNotification_t)(ULONG flags, LdrDllNotifyFn fn, PVOID ctx, PVOID *cookie);
+static const ULONG kLdrDllLoaded = 1;
 
 constexpr int      kMaxSlots = 8;
 constexpr int      kMouseButtons = 5;
@@ -41,7 +61,7 @@ constexpr UINT     kMaintTimerMs = 1000;
 constexpr UINT     kMsgSyncTarget = WM_APP + 1;
 constexpr LONGLONG kCursorPostUs = 4000; // 250 Hz max legacy WM_MOUSEMOVE synthesis when cursor is visible
 constexpr LONGLONG kFgCheckUs    = 32000;
-static const DWORD kGtaMainHwndPtr = 0x00C97C1C; // RsGlobal.ps->window (GTA:SA 1.0 US)
+static const DWORD kRsGlobalPsPtr  = 0x00C17054; // RsGlobal.ps -> offset 0 is HWND window (GTA:SA 1.0 US)
 static const DWORD kGtaMenuActive  = 0x00BA67A4; // FrontEndMenuManager.m_bMenuActive
 static const wchar_t kRawClassName[] = L"ModernFpsBoostRawMouse";
 static const wchar_t kNvOverlayClass[] = L"{F54CC444-0903-46F8-AF1E-105BE5E18F46}";
@@ -131,8 +151,10 @@ static void SetTargetHwnd(HWND w)
 static void EnsureTargetHwndFallback()
 {
 	if (GetTargetHwnd()) return;
+	void *ps = nullptr;
 	HWND w = nullptr;
-	if (SafeReadBytes((const void *)kGtaMainHwndPtr, &w, sizeof(w)) && w && IsWindow(w))
+	if (SafeReadBytes((const void *)kRsGlobalPsPtr, &ps, sizeof(ps)) && ps &&
+	    SafeReadBytes(ps, &w, sizeof(w)) && w && IsWindow(w))
 		SetTargetHwnd(w);
 }
 
@@ -767,39 +789,98 @@ public:
 
 static HRESULT WINAPI hkDirectInput8Create(HINSTANCE hinst, DWORD dwVersion, REFIID riidltf, LPVOID *ppvOut, LPUNKNOWN punkOuter);
 
-static void TryHotpatchDInput8Export(void *fnAddr)
+static bool TryHotpatchDInput8Export(void *fnAddr, bool fromLdrNotify)
 {
-	if (g_dinputHotpatched || !fnAddr) return;
-	g_dinputHotpatched = true;
+	if (!fnAddr) return false;
+	if (InterlockedCompareExchange(&g_dinputHotpatched, 1, 0) != 0)
+		return true;
+
 	BYTE *p = (BYTE *)fnAddr;
 	static const BYTE kPrologue[5] = { 0x8B, 0xFF, 0x55, 0x8B, 0xEC };
-	if (!SafeMemMatch(p, kPrologue, 5)) return;
+	if (!SafeMemMatch(p, kPrologue, 5)) {
+		InterlockedExchange(&g_dinputHotpatched, 0);
+		return false;
+	}
 	BYTE pad[5] = {};
-	if (!SafeReadBytes(p - 5, pad, 5)) return;
-	for (int i = 0; i < 5; ++i)
-		if (pad[i] != 0x90 && pad[i] != 0xCC) return;
+	if (!SafeReadBytes(p - 5, pad, 5)) {
+		InterlockedExchange(&g_dinputHotpatched, 0);
+		return false;
+	}
+	for (int i = 0; i < 5; ++i) {
+		if (pad[i] != 0x90 && pad[i] != 0xCC) {
+			InterlockedExchange(&g_dinputHotpatched, 0);
+			return false;
+		}
+	}
 
-	oDirectInput8Create = (DirectInput8Create_t)(p + 2);
+	g_hotpatchOrig = (DirectInput8Create_t)(p + 2);
+	if (!oDirectInput8Create)
+		oDirectInput8Create = g_hotpatchOrig;
+
 	BYTE jmp5[5] = { 0xE9 };
 	int32_t rel = (int32_t)((uintptr_t)&hkDirectInput8Create - (uintptr_t)p);
 	memcpy(jmp5 + 1, &rel, 4);
 	BYTE shortJmp[2] = { 0xEB, 0xF9 };
-	if (PatchBytes((DWORD)(p - 5), pad, jmp5, 5) && PatchBytes((DWORD)p, kPrologue, shortJmp, 2))
-		Log("HighPollingMouseFix: hotpatched dinput8!DirectInput8Create");
-	else
-		oDirectInput8Create = (DirectInput8Create_t)fnAddr;
+	if (PatchBytes((DWORD)(p - 5), pad, jmp5, 5) && PatchBytes((DWORD)p, kPrologue, shortJmp, 2)) {
+		if (fromLdrNotify)
+			InterlockedExchange(&g_hotpatchedViaLdr, 1);
+		else
+			Log("HighPollingMouseFix: hotpatched dinput8!DirectInput8Create");
+		return true;
+	}
+
+	g_hotpatchOrig = nullptr;
+	InterlockedExchange(&g_dinputHotpatched, 0);
+	return false;
+}
+
+static bool IsDInput8BaseName(const LdrUnicodeString *name)
+{
+	if (!name || !name->Buffer || name->Length != 11 * sizeof(wchar_t))
+		return false;
+	static const wchar_t kTarget[11] = { L'd', L'i', L'n', L'p', L'u', L't', L'8', L'.', L'd', L'l', L'l' };
+	for (int i = 0; i < 11; ++i) {
+		wchar_t c = name->Buffer[i];
+		if (c >= L'A' && c <= L'Z') c = (wchar_t)(c - L'A' + L'a');
+		if (c != kTarget[i]) return false;
+	}
+	return true;
+}
+
+static VOID CALLBACK OnDllNotify(ULONG reason, const LdrDllLoadedData *data, PVOID)
+{
+	if (reason != kLdrDllLoaded || !data || !data->DllBase) return;
+	if (!IsDInput8BaseName(data->BaseDllName)) return;
+	void *fn = (void *)GetProcAddress((HMODULE)data->DllBase, "DirectInput8Create");
+	if (fn)
+		TryHotpatchDInput8Export(fn, true);
 }
 
 static HRESULT WINAPI hkDirectInput8Create(HINSTANCE hinst, DWORD dwVersion, REFIID riidltf, LPVOID *ppvOut, LPUNKNOWN punkOuter)
 {
-	if (!oDirectInput8Create) {
+	// Reentrancy guard: if another mod hooked 0x8E3EC4 and forwards to dinput8!DirectInput8Create,
+	// let the inner call pass straight to the real export without double-wrapping.
+	if (t_inDirectInputCreate > 0) {
+		DirectInput8Create_t raw = g_hotpatchOrig ? g_hotpatchOrig : oDirectInput8Create;
+		return raw ? raw(hinst, dwVersion, riidltf, ppvOut, punkOuter) : E_FAIL;
+	}
+
+	DirectInput8Create_t target = g_hotpatchOrig ? g_hotpatchOrig : oDirectInput8Create;
+	if (!target) {
 		HMODULE hm = LoadLibraryA("dinput8.dll");
 		void *fn = hm ? (void *)GetProcAddress(hm, "DirectInput8Create") : nullptr;
 		if (!fn) return E_FAIL;
 		oDirectInput8Create = (DirectInput8Create_t)fn;
-		TryHotpatchDInput8Export(fn);
+		TryHotpatchDInput8Export(fn, false);
+		target = g_hotpatchOrig ? g_hotpatchOrig : oDirectInput8Create;
 	}
-	HRESULT hr = oDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
+	if (InterlockedExchange(&g_hotpatchedViaLdr, 0) != 0)
+		Log("HighPollingMouseFix: hotpatched dinput8!DirectInput8Create (via LdrNotify)");
+
+	t_inDirectInputCreate++;
+	HRESULT hr = target(hinst, dwVersion, riidltf, ppvOut, punkOuter);
+	t_inDirectInputCreate--;
+
 	if (FAILED(hr) || !ppvOut || !*ppvOut || punkOuter != nullptr)
 		return hr;
 
@@ -818,28 +899,41 @@ static void Load(const Ini &) {}
 static void Apply()
 {
 	void *cur = nullptr;
-	if (!SafeReadBytes((const void *)kDelayIatDirectInput8Create, &cur, 4) || !cur) return;
-	// Safe inside DllMain: only patches GTA:SA's delay-load IAT slot (no LoadLibrary under loader lock).
-	void *hook = (void *)&hkDirectInput8Create;
-	if (cur == (void *)kDelayThunkDirectInput8Create) {
-		g_fixHighPollingMouseFix.active = PatchBytes(kDelayIatDirectInput8Create, &cur, &hook, 4);
-	} else {
-		// Another mod already resolved or hooked the slot; chain onto it cleanly.
-		oDirectInput8Create = (DirectInput8Create_t)cur;
+	if (SafeReadBytes((const void *)kDelayIatDirectInput8Create, &cur, 4) && cur) {
+		// Safe inside DllMain: only patches GTA:SA's delay-load IAT slot (no LoadLibrary under loader lock).
+		void *hook = (void *)&hkDirectInput8Create;
+		if (cur != (void *)kDelayThunkDirectInput8Create)
+			oDirectInput8Create = (DirectInput8Create_t)cur;
 		g_fixHighPollingMouseFix.active = PatchBytes(kDelayIatDirectInput8Create, &cur, &hook, 4);
 	}
-	Log(g_fixHighPollingMouseFix.active
-	        ? "HighPollingMouseFix: hooked GTA:SA DirectInput8Create delay-IAT (0x%08lX)"
-	        : "HighPollingMouseFix: failed to patch DirectInput8Create delay-IAT",
-	    kDelayIatDirectInput8Create);
-	// If dinput8.dll is already loaded (e.g. dinput8 ASI loader or earlier plugin), hotpatch its export now
-	// without calling LoadLibraryA under loader lock (only when no other mod hooked the delay-IAT slot).
-	if (HMODULE hm = GetModuleHandleA("dinput8.dll")) {
-		if (void *fn = (void *)GetProcAddress(hm, "DirectInput8Create")) {
-			if (cur == (void *)kDelayThunkDirectInput8Create || cur == fn)
-				TryHotpatchDInput8Export(fn);
-		}
+
+	// Hotpatch system dinput8.dll immediately if already mapped (e.g. dinput8 ASI loader or earlier plugin),
+	// and register an LdrDllNotification so any later load (SilentPatchSA.asi, SAMPFUNCS, samp.dll, etc.)
+	// is hotpatched synchronously before DirectInput8Create can ever be called.
+	bool hotNow = false;
+	wchar_t sysPath[MAX_PATH] = {};
+	UINT sysLen = GetSystemDirectoryW(sysPath, MAX_PATH);
+	if (sysLen > 0 && sysLen + 14 < MAX_PATH) {
+		lstrcatW(sysPath, L"\\dinput8.dll");
+		if (HMODULE hmSys = GetModuleHandleW(sysPath))
+			hotNow = TryHotpatchDInput8Export((void *)GetProcAddress(hmSys, "DirectInput8Create"), false);
 	}
+	if (!hotNow) {
+		if (HMODULE hm = GetModuleHandleW(L"dinput8.dll"))
+			hotNow = TryHotpatchDInput8Export((void *)GetProcAddress(hm, "DirectInput8Create"), false);
+	}
+
+	bool ldrOk = false;
+	if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+		auto regFn = (LdrRegisterDllNotification_t)GetProcAddress(ntdll, "LdrRegisterDllNotification");
+		if (regFn && regFn(0, OnDllNotify, nullptr, &g_ldrCookie) == 0)
+			ldrOk = true;
+	}
+	if (hotNow || ldrOk)
+		g_fixHighPollingMouseFix.active = true;
+
+	Log("HighPollingMouseFix: ready (delayIAT=%d, hotpatchNow=%d, ldrNotify=%d)",
+	    (int)(cur != nullptr), (int)hotNow, (int)ldrOk);
 }
 
 static void Report(std::string &out, double secs)

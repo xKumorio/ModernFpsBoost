@@ -16,7 +16,7 @@
 static const DWORD kIatPeekMessageA = 0x8582BC;
 static const DWORD kForegroundApp   = 0x8D621C; // 1 while GTA window is focused
 static const DWORD kMenuActive      = 0xBA67A4; // 1 while ESC pause menu is open
-static const DWORD kGtaMainHwndPtr  = 0xC97C1C; // RsGlobal.ps->window
+static const DWORD kRsGlobalPsPtr   = 0xC17054; // RsGlobal.ps -> offset 0 is HWND window
 
 static BOOL(WINAPI *oPeekMessageA)(LPMSG, HWND, UINT, UINT, UINT);
 
@@ -34,23 +34,24 @@ static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
 	const DWORD tid = GetCurrentThreadId();
 	if (tid != g_mainThread) {
 		// Auto-heal g_mainThread if an external launcher/injector loaded the .asi via CreateRemoteThread.
-		HWND gw = *(HWND *)kGtaMainHwndPtr;
-		if (gw && GetWindowThreadProcessId(gw, nullptr) == tid) {
+		void *ps = nullptr;
+		HWND gw = nullptr;
+		if (SafeReadBytes((const void *)kRsGlobalPsPtr, &ps, sizeof(ps)) && ps &&
+		    SafeReadBytes(ps, &gw, sizeof(gw)) && gw && GetWindowThreadProcessId(gw, nullptr) == tid) {
 			g_mainThread = tid;
 			Log("MessagePumpFix: adopted game window thread %lu as main thread", tid);
 		} else {
 			return oPeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
 		}
 	}
-	if (g_intervalMs <= 0 ||
-	    hWnd != nullptr || wMsgFilterMin != 0 || wMsgFilterMax != 0 || !(wRemoveMsg & PM_REMOVE))
+	if (hWnd != nullptr || wMsgFilterMin != 0 || wMsgFilterMax != 0 || !(wRemoveMsg & PM_REMOVE))
 		return oPeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
 
 	g_calls++;
 
 	LARGE_INTEGER now = {};
-	// Time-bound a single while(PeekMessageA) burst to 2ms while focused in-game so 4K/8K Hz mouse
-	// message storms (WM_MOUSEMOVE / DINPUT8 hooks) can never starve frame rendering for 150-370ms.
+	// Time-bound a single while(PeekMessageA) burst to 2ms while focused in-game (even if interval_ms=0)
+	// so 4K/8K Hz message storms can never starve frame rendering for 150-370ms.
 	if (g_draining && *(int *)kForegroundApp && !*(BYTE *)kMenuActive) {
 		if (++g_burstMsgs >= 8) {
 			QueryPerformanceCounter(&now);
@@ -65,16 +66,16 @@ static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
 	}
 
 	// Bypass throttling while Raw Input (WM_INPUT, e.g. RawInput.asi / SensFix) is active,
-	// because GetInputState() only checks QS_KEY | QS_MOUSEBUTTON and ignores QS_RAWINPUT.
+	// or when interval_ms=0 (burst cap above still protects against 150-370ms storms).
 	bool rawInputActive = false;
-	if (g_lastRawInput != 0) {
+	if (g_intervalMs > 0 && g_lastRawInput != 0) {
 		if (!now.QuadPart) QueryPerformanceCounter(&now);
 		rawInputActive = (now.QuadPart - g_lastRawInput) < (g_freq * 5);
 	}
 
-	// Always pump immediately when unfocused, in pause menu, draining a burst, Raw Input is active,
+	// Always pump immediately when interval_ms=0, unfocused, in pause menu, draining a burst, Raw Input is active,
 	// or any keyboard/mouse-button event is pending (GetInputState is pure usermode on Win10/11).
-	if (rawInputActive || !*(int *)kForegroundApp || *(BYTE *)kMenuActive || g_draining || GetInputState()) {
+	if (g_intervalMs <= 0 || rawInputActive || !*(int *)kForegroundApp || *(BYTE *)kMenuActive || g_draining || GetInputState()) {
 		const bool wasDraining = g_draining;
 		BOOL res = oPeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
 		g_draining = (res != FALSE);
