@@ -14,6 +14,7 @@ struct UiConfig {
 	bool fpsOverlay = false;     // [Menu] fps_overlay: telemetry strip in the corner while menu is closed
 	int  overlayRefreshMs = 500; // [Menu] overlay_refresh_ms: HUD / monitor readout refresh cadence (200..1000 ms)
 	int  language = 0;           // [Menu] language: RU=0, ZH=1, EN=2
+	bool disableUi = false;      // [Menu] disable_ui: 1 = completely disables the ImGui menu/overlay (default 0)
 };
 extern UiConfig g_ui;
 

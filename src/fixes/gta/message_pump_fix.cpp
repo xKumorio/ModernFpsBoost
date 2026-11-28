@@ -23,6 +23,8 @@ static int g_intervalMs = 3;
 static LONGLONG g_freq;
 static LONGLONG g_lastPump;
 static LONGLONG g_lastRawInput;
+static LONGLONG g_burstStart;
+static int g_burstMsgs;
 static bool g_draining;
 static unsigned g_calls, g_skipped;
 
@@ -35,23 +37,48 @@ static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
 	g_calls++;
 
 	LARGE_INTEGER now = {};
+	// Time-bound a single while(PeekMessageA) burst to 2ms while focused in-game so 4K/8K Hz mouse
+	// message storms (WM_MOUSEMOVE / DINPUT8 hooks) can never starve frame rendering for 150-370ms.
+	if (g_draining && *(int *)kForegroundApp && !*(BYTE *)kMenuActive) {
+		if (++g_burstMsgs >= 8) {
+			QueryPerformanceCounter(&now);
+			if (g_burstStart != 0 && (now.QuadPart - g_burstStart) >= (g_freq / 500)) {
+				g_draining = false;
+				g_burstMsgs = 0;
+				g_burstStart = 0;
+				g_lastPump = 0; // resume draining immediately on the very next frame
+				return FALSE;
+			}
+		}
+	}
+
 	// Bypass throttling while Raw Input (WM_INPUT, e.g. RawInput.asi / SensFix) is active,
 	// because GetInputState() only checks QS_KEY | QS_MOUSEBUTTON and ignores QS_RAWINPUT.
 	bool rawInputActive = false;
 	if (g_lastRawInput != 0) {
-		QueryPerformanceCounter(&now);
+		if (!now.QuadPart) QueryPerformanceCounter(&now);
 		rawInputActive = (now.QuadPart - g_lastRawInput) < (g_freq * 5);
 	}
 
 	// Always pump immediately when unfocused, in pause menu, draining a burst, Raw Input is active,
 	// or any keyboard/mouse-button event is pending (GetInputState is pure usermode on Win10/11).
 	if (rawInputActive || !*(int *)kForegroundApp || *(BYTE *)kMenuActive || g_draining || GetInputState()) {
+		const bool wasDraining = g_draining;
 		BOOL res = oPeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
 		g_draining = (res != FALSE);
-		if (res && lpMsg && lpMsg->message == WM_INPUT) {
-			if (!now.QuadPart) QueryPerformanceCounter(&now);
-			g_lastRawInput = now.QuadPart;
-		} else if (!res) {
+		if (res) {
+			if (!wasDraining) {
+				if (!now.QuadPart) QueryPerformanceCounter(&now);
+				g_burstStart = now.QuadPart;
+				g_burstMsgs = 1;
+			}
+			if (lpMsg && lpMsg->message == WM_INPUT) {
+				if (!now.QuadPart) QueryPerformanceCounter(&now);
+				g_lastRawInput = now.QuadPart;
+			}
+		} else {
+			g_burstMsgs = 0;
+			g_burstStart = 0;
 			if (!now.QuadPart) QueryPerformanceCounter(&now);
 			g_lastPump = now.QuadPart;
 		}
@@ -67,10 +94,16 @@ static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
 
 	BOOL res = oPeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
 	g_draining = (res != FALSE);
-	if (res && lpMsg && lpMsg->message == WM_INPUT)
-		g_lastRawInput = now.QuadPart;
-	else if (!res)
+	if (res) {
+		g_burstStart = now.QuadPart;
+		g_burstMsgs = 1;
+		if (lpMsg && lpMsg->message == WM_INPUT)
+			g_lastRawInput = now.QuadPart;
+	} else {
+		g_burstMsgs = 0;
+		g_burstStart = 0;
 		g_lastPump = now.QuadPart;
+	}
 	return res;
 }
 

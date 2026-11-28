@@ -32,6 +32,7 @@ static Fix *const kFixes[] = {
 	&g_fixEnvMapCache,
 	&g_fixCursorCenterFix,
 	&g_fixMessagePumpFix,
+	&g_fixHighPollingMouseFix,
 	&g_fixAnimMathSSE,
 	&g_fixAnimBlendSSE,
 	&g_fixFrameSyncFast,

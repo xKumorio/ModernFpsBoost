@@ -33,6 +33,7 @@ extern Fix g_fixStreamMemBoost;
 extern Fix g_fixEnvMapCache;
 extern Fix g_fixCursorCenterFix;
 extern Fix g_fixMessagePumpFix;
+extern Fix g_fixHighPollingMouseFix;
 extern Fix g_fixAnimMathSSE;
 extern Fix g_fixAnimBlendSSE;
 extern Fix g_fixFrameSyncFast;

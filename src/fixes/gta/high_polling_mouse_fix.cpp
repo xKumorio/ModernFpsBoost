@@ -1,0 +1,814 @@
+// ModernFpsBoost - Copyright (c) 2026 Softik Inquisitor (https://vk.ru/miurawr). All rights reserved.
+// Copying, redistribution or reuse of this file without the author's permission is prohibited.
+// [HighPollingMouseFix] Offloads mouse input from DINPUT8.dll to a dedicated Raw Input thread with
+// RIDEV_NOLEGACY and throttled 500 Hz legacy cursor synthesis. Eliminates 150-370 ms freezes on
+// 2000/4000/8000 Hz polling-rate mice caused by DINPUT8.dll + win32kfull/CoreMessaging flooding
+// GTA:SA's main thread message pump.
+
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
+#include <new>
+#include <stdint.h>
+#include <string.h>
+#include <type_traits>
+
+#include "../registry.h"
+
+namespace {
+
+static const DWORD kDelayIatDirectInput8Create = 0x008E3EC4;
+static const DWORD kDelayThunkDirectInput8Create = 0x00817508;
+
+static const GUID kGuidSysMouse =
+    { 0x6F1D2B60, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
+static const GUID kIidDirectInput8A =
+    { 0xBF798030, 0x483A, 0x4DA2, { 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00 } };
+static const GUID kIidDirectInput8W =
+    { 0xBF798031, 0x483A, 0x4DA2, { 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00 } };
+static const GUID kIidDirectInputDevice8A =
+    { 0x54D41080, 0xDC15, 0x4833, { 0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x7F } };
+static const GUID kIidDirectInputDevice8W =
+    { 0x54D41081, 0xDC15, 0x4833, { 0xA4, 0x1B, 0x74, 0x8F, 0x73, 0xA3, 0x81, 0x7F } };
+
+typedef HRESULT(WINAPI *DirectInput8Create_t)(HINSTANCE, DWORD, REFIID, LPVOID *, LPUNKNOWN);
+static DirectInput8Create_t oDirectInput8Create = nullptr;
+static bool g_dinputHotpatched = false;
+
+constexpr int      kMaxSlots = 8;
+constexpr int      kMouseButtons = 5;
+constexpr UINT_PTR kMaintTimerId = 1;
+constexpr UINT     kMaintTimerMs = 1000;
+constexpr LONGLONG kCursorPostUs = 2000; // 500 Hz max legacy WM_MOUSEMOVE synthesis
+constexpr LONGLONG kFgCheckUs    = 32000;
+static const wchar_t kRawClassName[] = L"ModernFpsBoostRawMouse";
+static const wchar_t kNvOverlayClass[] = L"{F54CC444-0903-46F8-AF1E-105BE5E18F46}";
+
+struct Accumulator {
+	volatile LONG active;
+	volatile LONG x;
+	volatile LONG y;
+	volatile LONG wheel;
+	volatile LONG buttonsDown;
+	volatile LONG buttonsLatched;
+};
+
+static Accumulator g_slots[kMaxSlots] = {};
+static volatile LONG g_rawStarted = 0;
+static HANDLE g_rawThread = nullptr;
+static HANDLE g_rawReadyEv = nullptr;
+static HWND   g_rawWnd = nullptr;
+static bool   g_rawReady = false;
+static volatile LONG g_targetHwndAtomic = 0;
+static volatile LONG g_notifyEvAtomic = 0;
+static LONGLONG g_qpcFreq = 0;
+static volatile LONG g_packetsTotal = 0;
+
+// Accessed strictly on RawInputThread:
+static bool     g_legacySuppressed = false;
+static bool     g_isForeground = false;
+static LONGLONG g_lastFgQpc = 0;
+static bool     g_haveAbs = false;
+static LONG     g_lastAbsX = 0, g_lastAbsY = 0;
+static LONG     g_clientW = 0, g_clientH = 0;
+static LONG     g_lastPostedX = -1, g_lastPostedY = -1;
+static LONGLONG g_lastPostQpc = 0;
+static bool     g_wantDblClk = false;
+static DWORD    g_dblClkMs = 500;
+static LONG     g_dblClkW = 4, g_dblClkH = 4;
+static DWORD    g_lastBtnTick[kMouseButtons] = {};
+static POINT    g_lastBtnPos[kMouseButtons] = {};
+static WPARAM   g_mkFlags = 0;
+
+static inline LONGLONG QpcNow()
+{
+	LARGE_INTEGER q = {};
+	QueryPerformanceCounter(&q);
+	return q.QuadPart;
+}
+
+static inline LONGLONG MicrosSince(LONGLONG prev, LONGLONG *nowOut)
+{
+	LONGLONG now = QpcNow();
+	if (nowOut) *nowOut = now;
+	if (!prev || !g_qpcFreq) return -1;
+	return ((now - prev) * 1000000LL) / g_qpcFreq;
+}
+
+static inline HWND GetTargetHwnd()
+{
+	return reinterpret_cast<HWND>((intptr_t)InterlockedCompareExchange(&g_targetHwndAtomic, 0, 0));
+}
+
+static void RefreshTargetMetrics()
+{
+	HWND w = GetTargetHwnd();
+	if (!w || !IsWindow(w)) return;
+	RECT rc = {};
+	if (GetClientRect(w, &rc)) {
+		g_clientW = rc.right - rc.left;
+		g_clientH = rc.bottom - rc.top;
+	}
+	g_wantDblClk = (GetClassLongPtrW(w, GCL_STYLE) & CS_DBLCLKS) != 0;
+	g_dblClkMs = GetDoubleClickTime();
+	g_dblClkW = GetSystemMetrics(SM_CXDOUBLECLK);
+	g_dblClkH = GetSystemMetrics(SM_CYDOUBLECLK);
+}
+
+static void SetTargetHwnd(HWND w)
+{
+	if (!w || !IsWindow(w)) return;
+	HWND prev = GetTargetHwnd();
+	InterlockedExchange(&g_targetHwndAtomic, (LONG)(intptr_t)w);
+	if (prev != w) {
+		g_lastPostedX = -1;
+		g_lastPostedY = -1;
+	}
+}
+
+static bool ShouldSuppressLegacy(HWND fg)
+{
+	HWND target = GetTargetHwnd();
+	if (!target || !fg || !IsWindow(target)) return false;
+	HWND root = GetAncestor(target, GA_ROOT);
+	return fg == (root ? root : target);
+}
+
+static bool HeldByNvidiaOverlay(HWND target)
+{
+	if (!target || !IsWindow(target) || !GetModuleHandleW(L"nvspcap.dll")) return false;
+	wchar_t cls[64] = {};
+	GetClassNameW(target, cls, 64);
+	return lstrcmpW(cls, kNvOverlayClass) == 0;
+}
+
+static bool RegisterRawMouse(HWND wnd, bool suppressLegacy)
+{
+	RAWINPUTDEVICE rid = {};
+	rid.usUsagePage = 0x01;
+	rid.usUsage = 0x02;
+	rid.dwFlags = RIDEV_INPUTSINK | (suppressLegacy ? RIDEV_NOLEGACY : 0u);
+	rid.hwndTarget = wnd;
+	if (!RegisterRawInputDevices(&rid, 1, sizeof(rid)))
+		return false;
+	g_legacySuppressed = suppressLegacy;
+	return true;
+}
+
+static void EnsureRawRegistration(HWND wnd)
+{
+	UINT count = 0;
+	if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == (UINT)-1) return;
+	if (count > 0 && count <= 32) {
+		RAWINPUTDEVICE devs[32] = {};
+		UINT got = count;
+		if (GetRegisteredRawInputDevices(devs, &got, sizeof(RAWINPUTDEVICE)) != (UINT)-1) {
+			for (UINT i = 0; i < got; ++i) {
+				if (devs[i].usUsagePage == 0x01 && devs[i].usUsage == 0x02 && devs[i].hwndTarget != wnd) {
+					if (HeldByNvidiaOverlay(devs[i].hwndTarget))
+						return; // Let NVIDIA App overlay keep mouse while open
+				}
+			}
+		}
+	}
+	RegisterRawMouse(wnd, ShouldSuppressLegacy(GetForegroundWindow()));
+}
+
+static bool CheckGameForeground()
+{
+	LONGLONG now = 0;
+	LONGLONG us = MicrosSince(g_lastFgQpc, &now);
+	if (g_lastFgQpc && us >= 0 && us < kFgCheckUs)
+		return g_isForeground;
+	g_lastFgQpc = now;
+
+	HWND fg = GetForegroundWindow();
+	DWORD pid = 0;
+	g_isForeground = (fg != nullptr && GetWindowThreadProcessId(fg, &pid) != 0 && pid == GetCurrentProcessId());
+	if (g_rawWnd && ShouldSuppressLegacy(fg) != g_legacySuppressed)
+		EnsureRawRegistration(g_rawWnd);
+	return g_isForeground;
+}
+
+static inline WPARAM CurrentKeyFlags()
+{
+	WPARAM f = g_mkFlags;
+	if (GetAsyncKeyState(VK_SHIFT) < 0)   f |= MK_SHIFT;
+	if (GetAsyncKeyState(VK_CONTROL) < 0) f |= MK_CONTROL;
+	return f;
+}
+
+static bool ReadClientCursor(HWND w, POINT &out)
+{
+	POINT pt = {};
+	if (!GetCursorPos(&pt) || !ScreenToClient(w, &pt)) return false;
+	if (g_clientW <= 0 || g_clientH <= 0) RefreshTargetMetrics();
+	if (g_clientW > 0) {
+		if (pt.x < 0) pt.x = 0;
+		else if (pt.x >= g_clientW) pt.x = g_clientW - 1;
+	}
+	if (g_clientH > 0) {
+		if (pt.y < 0) pt.y = 0;
+		else if (pt.y >= g_clientH) pt.y = g_clientH - 1;
+	}
+	out = pt;
+	return true;
+}
+
+static void PostLegacyMouseMove()
+{
+	HWND w = GetTargetHwnd();
+	if (!w) return;
+	LONGLONG now = 0;
+	LONGLONG us = MicrosSince(g_lastPostQpc, &now);
+	if (g_lastPostQpc && us >= 0 && us < kCursorPostUs) return;
+	g_lastPostQpc = now;
+
+	POINT pt = {};
+	if (!ReadClientCursor(w, pt)) return;
+	if (pt.x == g_lastPostedX && pt.y == g_lastPostedY) return;
+	g_lastPostedX = pt.x;
+	g_lastPostedY = pt.y;
+	PostMessageA(w, WM_MOUSEMOVE, CurrentKeyFlags(), MAKELPARAM(pt.x, pt.y));
+}
+
+static void PostLegacyButton(HWND w, int idx, bool down, UINT downMsg, UINT upMsg, UINT dblMsg, WPARAM mkBit, WORD xBtn)
+{
+	POINT pt = {};
+	if (!ReadClientCursor(w, pt)) return;
+	g_lastPostedX = pt.x;
+	g_lastPostedY = pt.y;
+	LPARAM lp = MAKELPARAM(pt.x, pt.y);
+
+	if (down) {
+		g_mkFlags |= mkBit;
+		UINT msg = downMsg;
+		DWORD tick = GetTickCount();
+		if (g_wantDblClk && g_lastBtnTick[idx] != 0 && (tick - g_lastBtnTick[idx]) <= g_dblClkMs) {
+			LONG dx = pt.x - g_lastBtnPos[idx].x; if (dx < 0) dx = -dx;
+			LONG dy = pt.y - g_lastBtnPos[idx].y; if (dy < 0) dy = -dy;
+			if (dx <= g_dblClkW / 2 && dy <= g_dblClkH / 2) {
+				msg = dblMsg;
+				g_lastBtnTick[idx] = 0;
+			} else {
+				g_lastBtnTick[idx] = tick;
+				g_lastBtnPos[idx] = pt;
+			}
+		} else {
+			g_lastBtnTick[idx] = tick;
+			g_lastBtnPos[idx] = pt;
+		}
+		WPARAM wp = CurrentKeyFlags();
+		if (xBtn) wp = MAKEWPARAM((WORD)wp, xBtn);
+		PostMessageA(w, msg, wp, lp);
+	} else {
+		g_mkFlags &= ~mkBit;
+		WPARAM wp = CurrentKeyFlags();
+		if (xBtn) wp = MAKEWPARAM((WORD)wp, xBtn);
+		PostMessageA(w, upMsg, wp, lp);
+	}
+}
+
+static void PostLegacyButtonsAndWheel(USHORT flags, LONG wheel)
+{
+	HWND w = GetTargetHwnd();
+	if (!w) return;
+	if (flags & RI_MOUSE_LEFT_BUTTON_DOWN)   PostLegacyButton(w, 0, true,  WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON, 0);
+	if (flags & RI_MOUSE_LEFT_BUTTON_UP)     PostLegacyButton(w, 0, false, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON, 0);
+	if (flags & RI_MOUSE_RIGHT_BUTTON_DOWN)  PostLegacyButton(w, 1, true,  WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, MK_RBUTTON, 0);
+	if (flags & RI_MOUSE_RIGHT_BUTTON_UP)    PostLegacyButton(w, 1, false, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, MK_RBUTTON, 0);
+	if (flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) PostLegacyButton(w, 2, true,  WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON, 0);
+	if (flags & RI_MOUSE_MIDDLE_BUTTON_UP)   PostLegacyButton(w, 2, false, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON, 0);
+	if (flags & RI_MOUSE_BUTTON_4_DOWN)      PostLegacyButton(w, 3, true,  WM_XBUTTONDOWN, WM_XBUTTONUP, WM_XBUTTONDBLCLK, MK_XBUTTON1, XBUTTON1);
+	if (flags & RI_MOUSE_BUTTON_4_UP)        PostLegacyButton(w, 3, false, WM_XBUTTONDOWN, WM_XBUTTONUP, WM_XBUTTONDBLCLK, MK_XBUTTON1, XBUTTON1);
+	if (flags & RI_MOUSE_BUTTON_5_DOWN)      PostLegacyButton(w, 4, true,  WM_XBUTTONDOWN, WM_XBUTTONUP, WM_XBUTTONDBLCLK, MK_XBUTTON2, XBUTTON2);
+	if (flags & RI_MOUSE_BUTTON_5_UP)        PostLegacyButton(w, 4, false, WM_XBUTTONDOWN, WM_XBUTTONUP, WM_XBUTTONDBLCLK, MK_XBUTTON2, XBUTTON2);
+	if (wheel != 0) {
+		POINT scr = {};
+		if (GetCursorPos(&scr))
+			PostMessageA(w, WM_MOUSEWHEEL, MAKEWPARAM((WORD)CurrentKeyFlags(), (WORD)(SHORT)wheel), MAKELPARAM(scr.x, scr.y));
+	}
+}
+
+static inline void AccumButton(Accumulator &s, USHORT flags, USHORT downF, USHORT upF, int bit)
+{
+	if (flags & downF) {
+		InterlockedOr(&s.buttonsDown, 1L << bit);
+		InterlockedOr(&s.buttonsLatched, 1L << bit);
+	}
+	if (flags & upF)
+		InterlockedAnd(&s.buttonsDown, ~(1L << bit));
+}
+
+static void HandleRawMouse(const RAWMOUSE &m)
+{
+	if (!CheckGameForeground()) return;
+	InterlockedIncrement(&g_packetsTotal);
+
+	LONG dx = 0, dy = 0;
+	if (m.usFlags & MOUSE_MOVE_ABSOLUTE) {
+		bool vd = (m.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+		int sw = GetSystemMetrics(vd ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
+		int sh = GetSystemMetrics(vd ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
+		LONG ax = MulDiv(m.lLastX, sw, 65535);
+		LONG ay = MulDiv(m.lLastY, sh, 65535);
+		if (g_haveAbs) { dx = ax - g_lastAbsX; dy = ay - g_lastAbsY; }
+		g_lastAbsX = ax; g_lastAbsY = ay; g_haveAbs = true;
+	} else {
+		g_haveAbs = false;
+		dx = m.lLastX;
+		dy = m.lLastY;
+	}
+
+	USHORT flags = m.usButtonFlags;
+	LONG wheel = (flags & RI_MOUSE_WHEEL) ? (SHORT)m.usButtonData : 0;
+
+	for (int i = 0; i < kMaxSlots; ++i) {
+		Accumulator &s = g_slots[i];
+		if (!s.active) continue;
+		if (dx) InterlockedExchangeAdd(&s.x, dx);
+		if (dy) InterlockedExchangeAdd(&s.y, dy);
+		if (wheel) InterlockedExchangeAdd(&s.wheel, wheel);
+		if (flags) {
+			AccumButton(s, flags, RI_MOUSE_LEFT_BUTTON_DOWN,   RI_MOUSE_LEFT_BUTTON_UP,   0);
+			AccumButton(s, flags, RI_MOUSE_RIGHT_BUTTON_DOWN,  RI_MOUSE_RIGHT_BUTTON_UP,  1);
+			AccumButton(s, flags, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP, 2);
+			AccumButton(s, flags, RI_MOUSE_BUTTON_4_DOWN,      RI_MOUSE_BUTTON_4_UP,      3);
+			AccumButton(s, flags, RI_MOUSE_BUTTON_5_DOWN,      RI_MOUSE_BUTTON_5_UP,      4);
+		}
+	}
+
+	if (g_legacySuppressed) {
+		if (dx || dy) PostLegacyMouseMove();
+		if (flags || wheel) PostLegacyButtonsAndWheel(flags, wheel);
+	}
+}
+
+static void ProcessRawHandle(HRAWINPUT hRaw)
+{
+	alignas(8) BYTE buf[sizeof(RAWINPUT) + 16] = {};
+	UINT sz = sizeof(buf);
+	UINT got = GetRawInputData(hRaw, RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER));
+	if (got == (UINT)-1 || got < sizeof(RAWINPUTHEADER)) return;
+	const auto *ri = reinterpret_cast<const RAWINPUT *>(buf);
+	if (ri->header.dwType == RIM_TYPEMOUSE)
+		HandleRawMouse(ri->data.mouse);
+}
+
+static LRESULT CALLBACK RawWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+	if (msg == WM_INPUT) {
+		ProcessRawHandle(reinterpret_cast<HRAWINPUT>(lp));
+		return 0;
+	}
+	if (msg == WM_TIMER && wp == kMaintTimerId) {
+		EnsureRawRegistration(wnd);
+		RefreshTargetMetrics();
+		return 0;
+	}
+	return DefWindowProcW(wnd, msg, wp, lp);
+}
+
+static DWORD WINAPI RawInputThread(LPVOID)
+{
+	WNDCLASSEXW wc = {};
+	wc.cbSize = sizeof(wc);
+	wc.lpfnWndProc = RawWndProc;
+	wc.hInstance = GetModuleHandleW(nullptr);
+	wc.lpszClassName = kRawClassName;
+	RegisterClassExW(&wc);
+
+	g_rawWnd = CreateWindowExW(0, kRawClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+	if (!g_rawWnd) {
+		SetEvent(g_rawReadyEv);
+		return 0;
+	}
+	if (!RegisterRawMouse(g_rawWnd, ShouldSuppressLegacy(GetForegroundWindow()))) {
+		DestroyWindow(g_rawWnd);
+		g_rawWnd = nullptr;
+		SetEvent(g_rawReadyEv);
+		return 0;
+	}
+	SetTimer(g_rawWnd, kMaintTimerId, kMaintTimerMs, nullptr);
+	g_rawReady = true;
+	SetEvent(g_rawReadyEv);
+
+	MSG msg = {};
+	while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+		if (msg.message == WM_INPUT) {
+			ProcessRawHandle(reinterpret_cast<HRAWINPUT>(msg.lParam));
+			MSG q = {};
+			while (PeekMessageW(&q, nullptr, WM_INPUT, WM_INPUT, PM_REMOVE))
+				ProcessRawHandle(reinterpret_cast<HRAWINPUT>(q.lParam));
+			HANDLE ev = reinterpret_cast<HANDLE>((intptr_t)InterlockedCompareExchange(&g_notifyEvAtomic, 0, 0));
+			if (ev) SetEvent(ev);
+			continue;
+		}
+		TranslateMessage(&msg);
+		DispatchMessageW(&msg);
+	}
+	return 0;
+}
+
+static bool EnsureRawThread()
+{
+	if (InterlockedCompareExchange(&g_rawStarted, 1, 0) != 0)
+		return g_rawReady;
+	LARGE_INTEGER f = {};
+	QueryPerformanceFrequency(&f);
+	g_qpcFreq = f.QuadPart ? f.QuadPart : 10000000LL;
+	g_rawReadyEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	if (!g_rawReadyEv) return false;
+	g_rawThread = CreateThread(nullptr, 0, RawInputThread, nullptr, 0, nullptr);
+	if (!g_rawThread) return false;
+	WaitForSingleObject(g_rawReadyEv, 3000);
+	return g_rawReady;
+}
+
+static int AcquireSlot()
+{
+	for (int i = 0; i < kMaxSlots; ++i) {
+		if (InterlockedCompareExchange(&g_slots[i].active, 1, 0) == 0) {
+			InterlockedExchange(&g_slots[i].x, 0);
+			InterlockedExchange(&g_slots[i].y, 0);
+			InterlockedExchange(&g_slots[i].wheel, 0);
+			InterlockedExchange(&g_slots[i].buttonsDown, 0);
+			InterlockedExchange(&g_slots[i].buttonsLatched, 0);
+			return i;
+		}
+	}
+	return -1;
+}
+
+static void ReleaseSlot(int slot)
+{
+	if (slot >= 0 && slot < kMaxSlots)
+		InterlockedExchange(&g_slots[slot].active, 0);
+}
+
+static void ResetSlot(int slot)
+{
+	if (slot < 0 || slot >= kMaxSlots) return;
+	InterlockedExchange(&g_slots[slot].x, 0);
+	InterlockedExchange(&g_slots[slot].y, 0);
+	InterlockedExchange(&g_slots[slot].wheel, 0);
+	InterlockedExchange(&g_slots[slot].buttonsLatched, 0);
+}
+
+struct MouseSample {
+	LONG x, y, wheel;
+	ULONG buttons;
+};
+
+static void TakeSlot(int slot, MouseSample &out)
+{
+	out = {};
+	if (slot < 0 || slot >= kMaxSlots) return;
+	Accumulator &s = g_slots[slot];
+	out.x = InterlockedExchange(&s.x, 0);
+	out.y = InterlockedExchange(&s.y, 0);
+	out.wheel = InterlockedExchange(&s.wheel, 0);
+	LONG held = InterlockedCompareExchange(&s.buttonsDown, 0, 0);
+	LONG latched = InterlockedExchange(&s.buttonsLatched, 0);
+	out.buttons = (ULONG)(held | latched);
+}
+
+// ---------------------------------------------------------------- COM proxies
+
+template <typename BaseDev>
+class RawMouseDevice8 final : public BaseDev {
+	using DevCaps = DIDEVCAPS;
+	using ObjInst = typename std::conditional<std::is_same<BaseDev, IDirectInputDevice8W>::value,
+	                                          DIDEVICEOBJECTINSTANCEW, DIDEVICEOBJECTINSTANCEA>::type;
+	using DevInst = typename std::conditional<std::is_same<BaseDev, IDirectInputDevice8W>::value,
+	                                          DIDEVICEINSTANCEW, DIDEVICEINSTANCEA>::type;
+	using EffInfo = typename std::conditional<std::is_same<BaseDev, IDirectInputDevice8W>::value,
+	                                          DIEFFECTINFOW, DIEFFECTINFOA>::type;
+	using ActFmt  = typename std::conditional<std::is_same<BaseDev, IDirectInputDevice8W>::value,
+	                                          DIACTIONFORMATW, DIACTIONFORMATA>::type;
+	using ImgInfo = typename std::conditional<std::is_same<BaseDev, IDirectInputDevice8W>::value,
+	                                          DIDEVICEIMAGEINFOHEADERW, DIDEVICEIMAGEINFOHEADERA>::type;
+	using StrPtr  = typename std::conditional<std::is_same<BaseDev, IDirectInputDevice8W>::value,
+	                                          LPCWSTR, LPCSTR>::type;
+	using EnumObjCb = typename std::conditional<std::is_same<BaseDev, IDirectInputDevice8W>::value,
+	                                            LPDIENUMDEVICEOBJECTSCALLBACKW, LPDIENUMDEVICEOBJECTSCALLBACKA>::type;
+	using EnumEffCb = typename std::conditional<std::is_same<BaseDev, IDirectInputDevice8W>::value,
+	                                            LPDIENUMEFFECTSCALLBACKW, LPDIENUMEFFECTSCALLBACKA>::type;
+	using EnumFileCb = typename std::conditional<std::is_same<BaseDev, IDirectInputDevice8W>::value,
+	                                             LPDIENUMEFFECTSINFILECALLBACK, LPDIENUMEFFECTSINFILECALLBACK>::type;
+
+	BaseDev *m_real;
+	volatile LONG m_refs = 1;
+	int m_slot = -1;
+	bool m_acquired = false;
+	ULONG m_prevButtons = 0;
+	DWORD m_seq = 0;
+
+public:
+	explicit RawMouseDevice8(BaseDev *real) : m_real(real)
+	{
+		if (EnsureRawThread())
+			m_slot = AcquireSlot();
+	}
+
+	~RawMouseDevice8()
+	{
+		ReleaseSlot(m_slot);
+		if (m_real) m_real->Release();
+	}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, LPVOID *ppv) override
+	{
+		if (!ppv) return E_POINTER;
+		const GUID &selfIid = std::is_same<BaseDev, IDirectInputDevice8W>::value ? kIidDirectInputDevice8W : kIidDirectInputDevice8A;
+		if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, selfIid)) {
+			AddRef();
+			*ppv = static_cast<BaseDev *>(this);
+			return S_OK;
+		}
+		return m_real ? m_real->QueryInterface(riid, ppv) : E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_refs); }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		ULONG r = (ULONG)InterlockedDecrement(&m_refs);
+		if (r == 0) delete this;
+		return r;
+	}
+
+	HRESULT STDMETHODCALLTYPE GetCapabilities(LPDIDEVCAPS p) override { return m_real ? m_real->GetCapabilities(p) : DIERR_GENERIC; }
+	HRESULT STDMETHODCALLTYPE EnumObjects(EnumObjCb cb, LPVOID ref, DWORD f) override { return m_real ? m_real->EnumObjects(cb, ref, f) : DIERR_GENERIC; }
+	HRESULT STDMETHODCALLTYPE GetProperty(REFGUID g, LPDIPROPHEADER p) override { return m_real ? m_real->GetProperty(g, p) : DIERR_GENERIC; }
+	HRESULT STDMETHODCALLTYPE SetProperty(REFGUID g, LPCDIPROPHEADER p) override { return m_real ? m_real->SetProperty(g, p) : DI_OK; }
+
+	HRESULT STDMETHODCALLTYPE Acquire() override
+	{
+		if (m_slot < 0) return m_real ? m_real->Acquire() : DIERR_GENERIC;
+		if (!m_acquired) {
+			ResetSlot(m_slot);
+			m_acquired = true;
+		}
+		return DI_OK;
+	}
+	HRESULT STDMETHODCALLTYPE Unacquire() override
+	{
+		if (m_slot < 0) return m_real ? m_real->Unacquire() : DI_OK;
+		m_acquired = false;
+		ResetSlot(m_slot);
+		return DI_OK;
+	}
+	HRESULT STDMETHODCALLTYPE GetDeviceState(DWORD cbData, LPVOID lpvData) override
+	{
+		if (m_slot < 0) return m_real ? m_real->GetDeviceState(cbData, lpvData) : DIERR_GENERIC;
+		if (!lpvData) return E_POINTER;
+		if (!m_acquired) return DIERR_NOTACQUIRED;
+		if (cbData != sizeof(DIMOUSESTATE) && cbData != sizeof(DIMOUSESTATE2))
+			return DIERR_INVALIDPARAM;
+
+		MouseSample s = {};
+		TakeSlot(m_slot, s);
+		memset(lpvData, 0, cbData);
+		auto *ms = static_cast<DIMOUSESTATE *>(lpvData);
+		ms->lX = s.x;
+		ms->lY = s.y;
+		ms->lZ = s.wheel;
+		int maxBtns = (cbData == sizeof(DIMOUSESTATE2)) ? kMouseButtons : 4;
+		for (int i = 0; i < maxBtns; ++i)
+			ms->rgbButtons[i] = (s.buttons & (1u << i)) ? 0x80 : 0x00;
+		return DI_OK;
+	}
+	HRESULT STDMETHODCALLTYPE GetDeviceData(DWORD cbObjectData, LPDIDEVICEOBJECTDATA rgdod, LPDWORD pdwInOut, DWORD dwFlags) override
+	{
+		if (m_slot < 0) return m_real ? m_real->GetDeviceData(cbObjectData, rgdod, pdwInOut, dwFlags) : DIERR_GENERIC;
+		if (!pdwInOut) return E_POINTER;
+		if (!m_acquired) { *pdwInOut = 0; return DIERR_NOTACQUIRED; }
+		if (cbObjectData < sizeof(DIDEVICEOBJECTDATA)) { *pdwInOut = 0; return DIERR_INVALIDPARAM; }
+
+		const DWORD cap = *pdwInOut;
+		if (dwFlags & DIGDD_PEEK) {
+			Accumulator &a = g_slots[m_slot];
+			DWORD cnt = (a.x ? 1 : 0) + (a.y ? 1 : 0) + (a.wheel ? 1 : 0);
+			*pdwInOut = (cnt < cap) ? cnt : cap;
+			return DI_OK;
+		}
+		MouseSample s = {};
+		TakeSlot(m_slot, s);
+		DWORD out = 0;
+		DWORD ts = GetTickCount();
+		auto push = [&](DWORD ofs, DWORD data) {
+			if (rgdod && out < cap) {
+				auto *d = reinterpret_cast<DIDEVICEOBJECTDATA *>((BYTE *)rgdod + (size_t)out * cbObjectData);
+				d->dwOfs = ofs;
+				d->dwData = data;
+				d->dwTimeStamp = ts;
+				d->dwSequence = ++m_seq;
+				d->uAppData = 0;
+			}
+			++out;
+		};
+		if (s.x)     push(DIMOFS_X, (DWORD)s.x);
+		if (s.y)     push(DIMOFS_Y, (DWORD)s.y);
+		if (s.wheel) push(DIMOFS_Z, (DWORD)s.wheel);
+		static const DWORD kBtnOfs[kMouseButtons] = { DIMOFS_BUTTON0, DIMOFS_BUTTON1, DIMOFS_BUTTON2, DIMOFS_BUTTON3, DIMOFS_BUTTON4 };
+		for (int i = 0; i < kMouseButtons; ++i) {
+			bool was = (m_prevButtons & (1u << i)) != 0;
+			bool now = (s.buttons & (1u << i)) != 0;
+			if (was != now) push(kBtnOfs[i], now ? 0x80u : 0u);
+		}
+		m_prevButtons = s.buttons;
+		*pdwInOut = (out < cap) ? out : cap;
+		return (out > cap) ? DI_BUFFEROVERFLOW : DI_OK;
+	}
+	HRESULT STDMETHODCALLTYPE SetDataFormat(LPCDIDATAFORMAT p) override { return m_real ? m_real->SetDataFormat(p) : DI_OK; }
+	HRESULT STDMETHODCALLTYPE SetEventNotification(HANDLE h) override
+	{
+		InterlockedExchange(&g_notifyEvAtomic, (LONG)(intptr_t)h);
+		return DI_OK;
+	}
+	HRESULT STDMETHODCALLTYPE SetCooperativeLevel(HWND hwnd, DWORD flags) override
+	{
+		SetTargetHwnd(hwnd);
+		// Keep underlying DINPUT8 device unacquired & non-exclusive so DINPUT8 never grabs 8K raw input on the game thread.
+		if (m_real) m_real->SetCooperativeLevel(hwnd, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND);
+		(void)flags;
+		return DI_OK;
+	}
+	HRESULT STDMETHODCALLTYPE GetObjectInfo(ObjInst *p, DWORD o, DWORD h) override { return m_real ? m_real->GetObjectInfo(p, o, h) : DIERR_GENERIC; }
+	HRESULT STDMETHODCALLTYPE GetDeviceInfo(DevInst *p) override { return m_real ? m_real->GetDeviceInfo(p) : DIERR_GENERIC; }
+	HRESULT STDMETHODCALLTYPE RunControlPanel(HWND h, DWORD f) override { return m_real ? m_real->RunControlPanel(h, f) : DI_OK; }
+	HRESULT STDMETHODCALLTYPE Initialize(HINSTANCE i, DWORD v, REFGUID g) override { return m_real ? m_real->Initialize(i, v, g) : DI_OK; }
+	HRESULT STDMETHODCALLTYPE CreateEffect(REFGUID g, LPCDIEFFECT e, LPDIRECTINPUTEFFECT *o, LPUNKNOWN u) override { return m_real ? m_real->CreateEffect(g, e, o, u) : E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE EnumEffects(EnumEffCb cb, LPVOID r, DWORD t) override { return m_real ? m_real->EnumEffects(cb, r, t) : DI_OK; }
+	HRESULT STDMETHODCALLTYPE GetEffectInfo(EffInfo *p, REFGUID g) override { return m_real ? m_real->GetEffectInfo(p, g) : E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetForceFeedbackState(LPDWORD p) override { return m_real ? m_real->GetForceFeedbackState(p) : E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE SendForceFeedbackCommand(DWORD f) override { return m_real ? m_real->SendForceFeedbackCommand(f) : E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE EnumCreatedEffectObjects(LPDIENUMCREATEDEFFECTOBJECTSCALLBACK cb, LPVOID r, DWORD f) override { return m_real ? m_real->EnumCreatedEffectObjects(cb, r, f) : DI_OK; }
+	HRESULT STDMETHODCALLTYPE Escape(LPDIEFFESCAPE p) override { return m_real ? m_real->Escape(p) : E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE Poll() override
+	{
+		if (m_slot < 0) return m_real ? m_real->Poll() : DIERR_GENERIC;
+		return m_acquired ? DI_OK : DIERR_NOTACQUIRED;
+	}
+	HRESULT STDMETHODCALLTYPE SendDeviceData(DWORD a, LPCDIDEVICEOBJECTDATA b, LPDWORD c, DWORD d) override { return m_real ? m_real->SendDeviceData(a, b, c, d) : E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE EnumEffectsInFile(StrPtr f, EnumFileCb cb, LPVOID r, DWORD fl) override { return m_real ? m_real->EnumEffectsInFile(f, cb, r, fl) : DI_OK; }
+	HRESULT STDMETHODCALLTYPE WriteEffectToFile(StrPtr f, DWORD e, LPDIFILEEFFECT p, DWORD fl) override { return m_real ? m_real->WriteEffectToFile(f, e, p, fl) : E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE BuildActionMap(ActFmt *a, StrPtr u, DWORD f) override { return m_real ? m_real->BuildActionMap(a, u, f) : E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE SetActionMap(ActFmt *a, StrPtr u, DWORD f) override { return m_real ? m_real->SetActionMap(a, u, f) : E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE GetImageInfo(ImgInfo *p) override { return m_real ? m_real->GetImageInfo(p) : E_NOTIMPL; }
+};
+
+template <typename BaseDI, typename BaseDev>
+class RawDirectInput8 final : public BaseDI {
+	using EnumDevCb = typename std::conditional<std::is_same<BaseDI, IDirectInput8W>::value,
+	                                            LPDIENUMDEVICESCALLBACKW, LPDIENUMDEVICESCALLBACKA>::type;
+	using EnumSemCb = typename std::conditional<std::is_same<BaseDI, IDirectInput8W>::value,
+	                                            LPDIENUMDEVICESBYSEMANTICSCBW, LPDIENUMDEVICESBYSEMANTICSCBA>::type;
+	using ActFmt    = typename std::conditional<std::is_same<BaseDI, IDirectInput8W>::value,
+	                                            DIACTIONFORMATW, DIACTIONFORMATA>::type;
+	using CfgParams = typename std::conditional<std::is_same<BaseDI, IDirectInput8W>::value,
+	                                            LPDICONFIGUREDEVICESPARAMSW, LPDICONFIGUREDEVICESPARAMSA>::type;
+	using StrPtr    = typename std::conditional<std::is_same<BaseDI, IDirectInput8W>::value,
+	                                            LPCWSTR, LPCSTR>::type;
+
+	BaseDI *m_real;
+	volatile LONG m_refs = 1;
+
+public:
+	explicit RawDirectInput8(BaseDI *real) : m_real(real) {}
+	~RawDirectInput8() { if (m_real) m_real->Release(); }
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, LPVOID *ppv) override
+	{
+		if (!ppv) return E_POINTER;
+		const GUID &selfIid = std::is_same<BaseDI, IDirectInput8W>::value ? kIidDirectInput8W : kIidDirectInput8A;
+		if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, selfIid)) {
+			AddRef();
+			*ppv = static_cast<BaseDI *>(this);
+			return S_OK;
+		}
+		return m_real ? m_real->QueryInterface(riid, ppv) : E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_refs); }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		ULONG r = (ULONG)InterlockedDecrement(&m_refs);
+		if (r == 0) delete this;
+		return r;
+	}
+
+	HRESULT STDMETHODCALLTYPE CreateDevice(REFGUID rguid, BaseDev **lplpDevice, LPUNKNOWN pUnkOuter) override
+	{
+		HRESULT hr = m_real ? m_real->CreateDevice(rguid, lplpDevice, pUnkOuter) : DIERR_GENERIC;
+		if (SUCCEEDED(hr) && lplpDevice && *lplpDevice && pUnkOuter == nullptr && IsEqualGUID(rguid, kGuidSysMouse)) {
+			auto *proxy = new (std::nothrow) RawMouseDevice8<BaseDev>(*lplpDevice);
+			if (proxy) {
+				*lplpDevice = proxy;
+				Log("HighPollingMouseFix: DirectInput8 SysMouse offloaded to Raw Input thread (RIDEV_NOLEGACY)");
+			}
+		}
+		return hr;
+	}
+	HRESULT STDMETHODCALLTYPE EnumDevices(DWORD a, EnumDevCb b, LPVOID c, DWORD d) override { return m_real ? m_real->EnumDevices(a, b, c, d) : DIERR_GENERIC; }
+	HRESULT STDMETHODCALLTYPE GetDeviceStatus(REFGUID g) override { return m_real ? m_real->GetDeviceStatus(g) : DIERR_GENERIC; }
+	HRESULT STDMETHODCALLTYPE RunControlPanel(HWND h, DWORD f) override { return m_real ? m_real->RunControlPanel(h, f) : DI_OK; }
+	HRESULT STDMETHODCALLTYPE Initialize(HINSTANCE i, DWORD v) override { return m_real ? m_real->Initialize(i, v) : DI_OK; }
+	HRESULT STDMETHODCALLTYPE FindDevice(REFGUID g, StrPtr n, LPGUID o) override { return m_real ? m_real->FindDevice(g, n, o) : DIERR_GENERIC; }
+	HRESULT STDMETHODCALLTYPE EnumDevicesBySemantics(StrPtr u, ActFmt *a, EnumSemCb c, LPVOID r, DWORD f) override { return m_real ? m_real->EnumDevicesBySemantics(u, a, c, r, f) : DIERR_GENERIC; }
+	HRESULT STDMETHODCALLTYPE ConfigureDevices(LPDICONFIGUREDEVICESCALLBACK c, CfgParams p, DWORD f, LPVOID r) override { return m_real ? m_real->ConfigureDevices(c, p, f, r) : DIERR_GENERIC; }
+};
+
+static HRESULT WINAPI hkDirectInput8Create(HINSTANCE hinst, DWORD dwVersion, REFIID riidltf, LPVOID *ppvOut, LPUNKNOWN punkOuter);
+
+static void TryHotpatchDInput8Export(void *fnAddr)
+{
+	if (g_dinputHotpatched || !fnAddr) return;
+	g_dinputHotpatched = true;
+	BYTE *p = (BYTE *)fnAddr;
+	static const BYTE kPrologue[5] = { 0x8B, 0xFF, 0x55, 0x8B, 0xEC };
+	if (!SafeMemMatch(p, kPrologue, 5)) return;
+	BYTE pad[5] = {};
+	if (!SafeReadBytes(p - 5, pad, 5)) return;
+	for (int i = 0; i < 5; ++i)
+		if (pad[i] != 0x90 && pad[i] != 0xCC) return;
+
+	oDirectInput8Create = (DirectInput8Create_t)(p + 2);
+	BYTE jmp5[5] = { 0xE9 };
+	int32_t rel = (int32_t)((uintptr_t)&hkDirectInput8Create - (uintptr_t)p);
+	memcpy(jmp5 + 1, &rel, 4);
+	BYTE shortJmp[2] = { 0xEB, 0xF9 };
+	if (PatchBytes((DWORD)(p - 5), pad, jmp5, 5) && PatchBytes((DWORD)p, kPrologue, shortJmp, 2))
+		Log("HighPollingMouseFix: hotpatched dinput8!DirectInput8Create");
+	else
+		oDirectInput8Create = (DirectInput8Create_t)fnAddr;
+}
+
+static HRESULT WINAPI hkDirectInput8Create(HINSTANCE hinst, DWORD dwVersion, REFIID riidltf, LPVOID *ppvOut, LPUNKNOWN punkOuter)
+{
+	if (!oDirectInput8Create) {
+		HMODULE hm = LoadLibraryA("dinput8.dll");
+		void *fn = hm ? (void *)GetProcAddress(hm, "DirectInput8Create") : nullptr;
+		if (!fn) return E_FAIL;
+		oDirectInput8Create = (DirectInput8Create_t)fn;
+		TryHotpatchDInput8Export(fn);
+	}
+	HRESULT hr = oDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
+	if (FAILED(hr) || !ppvOut || !*ppvOut || punkOuter != nullptr)
+		return hr;
+
+	if (IsEqualIID(riidltf, kIidDirectInput8A)) {
+		auto *w = new (std::nothrow) RawDirectInput8<IDirectInput8A, IDirectInputDevice8A>(static_cast<IDirectInput8A *>(*ppvOut));
+		if (w) *ppvOut = w;
+	} else if (IsEqualIID(riidltf, kIidDirectInput8W)) {
+		auto *w = new (std::nothrow) RawDirectInput8<IDirectInput8W, IDirectInputDevice8W>(static_cast<IDirectInput8W *>(*ppvOut));
+		if (w) *ppvOut = w;
+	}
+	return hr;
+}
+
+static void Load(const Ini &) {}
+
+static void Apply()
+{
+	void *cur = nullptr;
+	if (!SafeReadBytes((const void *)kDelayIatDirectInput8Create, &cur, 4) || !cur) return;
+	// Safe inside DllMain: only patches GTA:SA's delay-load IAT slot (no LoadLibrary under loader lock).
+	void *hook = (void *)&hkDirectInput8Create;
+	if (cur == (void *)kDelayThunkDirectInput8Create) {
+		g_fixHighPollingMouseFix.active = PatchBytes(kDelayIatDirectInput8Create, &cur, &hook, 4);
+	} else {
+		// Another mod already resolved or hooked the slot; chain onto it cleanly.
+		oDirectInput8Create = (DirectInput8Create_t)cur;
+		g_fixHighPollingMouseFix.active = PatchBytes(kDelayIatDirectInput8Create, &cur, &hook, 4);
+	}
+	Log(g_fixHighPollingMouseFix.active
+	        ? "HighPollingMouseFix: hooked GTA:SA DirectInput8Create delay-IAT (0x%08lX)"
+	        : "HighPollingMouseFix: failed to patch DirectInput8Create delay-IAT",
+	    kDelayIatDirectInput8Create);
+}
+
+static void Report(std::string &out, double secs)
+{
+	LONG pkts = InterlockedExchange(&g_packetsTotal, 0);
+	if (pkts > 0 && secs > 0.0)
+		Appendf(out, Tr("HighPollingMouseFix: %.0f пакетов мыши/с вне главного потока\n",
+		                "HighPollingMouseFix: %.0f mouse packets/s off main thread\n"),
+		        pkts / secs);
+}
+
+} // namespace
+
+Fix g_fixHighPollingMouseFix = {
+	.section = "HighPollingMouseFix",
+	.title = "Фикс фризов мышей 2000–8000 Гц (Raw Input)",
+	.gain = "убирает фризы 150–370 мс",
+	.summary = "Убирает жёсткие фризы при движении мыши 2000/4000/8000 Гц в GTA:SA и SA-MP.",
+	.details = "На мышах с частотой опроса 2000–8000 Гц стандартный DirectInput8 (DINPUT8.dll) и поток "
+	           "устаревших WM_MOUSEMOVE/CoreMessaging забивают главный поток GTA:SA — один вызов PeekMessageA "
+	           "зависает в ядре Windows на 150–370 мс на каждый взмах мышкой.\n\n"
+	           "Фикс переносит чтение мыши в отдельный фоновый поток Raw Input с флагом RIDEV_NOLEGACY и "
+	           "отдаёт дельты игре за наносекунды через атомарные счётчики, а для меню/чата/ImGui шлёт "
+	           "аккуратный WM_MOUSEMOVE не чаще 500 Гц. Чувствительность и клики не меняются.",
+	.load = Load,
+	.gta = true,
+	.atStart = Apply,
+	.report = Report,
+};

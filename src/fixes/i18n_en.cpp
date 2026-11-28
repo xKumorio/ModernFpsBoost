@@ -181,6 +181,13 @@ static const FixEn kFixEn[] = {
 		"During tire smoke, exhaust, and gunfights, GTA SA spends up to 4-5% frame time in scalar x87 inside Fx_c::RotateVecAboutVec and FxInterpInfo::GetVal (constant fild and fnstsw ax stalls per keyframe).\n\nRodrigues rotation and keyframe lookup are moved to SSE2. Visuals are 100% identical.",
 	},
 	{
+		"HighPollingMouseFix",
+		"High polling-rate mouse fix (2K-8K Hz)",
+		"no 150-370 ms freezes",
+		"Eliminates severe stutters when moving 2000/4000/8000 Hz mice in GTA SA and SA-MP.",
+		"On 2000-8000 Hz mice, DirectInput8 (DINPUT8.dll) and legacy WM_MOUSEMOVE/CoreMessaging floods saturate GTA SA's main thread, causing single PeekMessageA calls to stall for 150-370 ms per mouse sweep.\n\nMouse input is offloaded to a dedicated Raw Input thread with RIDEV_NOLEGACY, delivering deltas lock-free in nanoseconds while posting clean 500 Hz cursor messages for menus, chat, and ImGui. Sensitivity and clicks are untouched.",
+	},
+	{
 		"MatrixSSE",
 		"RenderWare matrices on SSE",
 		"-2.5% frame",

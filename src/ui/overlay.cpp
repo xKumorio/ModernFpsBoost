@@ -120,6 +120,13 @@ static bool IsOverlayAlive()
 // true: the message is the menu's
 static bool MenuInput(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
+	if (g_ui.disableUi) {
+		if (g_open) {
+			g_open = false;
+			if (g_spLocked) SetSingleplayerCursor(false);
+		}
+		return false;
+	}
 	if (!IsOverlayAlive()) {
 		if (g_open) {
 			g_open = false;
@@ -535,6 +542,14 @@ static void OnFrame(IDirect3DDevice9 *device)
 			: SetWindowsHookExA(WH_GETMESSAGE, MsgHook, nullptr, GetWindowThreadProcessId(g_window, nullptr));
 		if (!g_msgHook) Log("Menu: message hook failed (%lu), keys reach the game first", GetLastError());
 	}
+	if (g_ui.disableUi) {
+		g_open = false;
+		g_openAnim = 0;
+		g_overlayStage = "frame.cursor";
+		UpdateCursor();
+		InterlockedExchange(&g_hwWanted, 0);
+		return;
+	}
 	g_overlayStage = "frame.cursor";
 	UpdateCursor();
 	g_overlayStage = "frame.chat";
@@ -930,6 +945,7 @@ void SaveUiConfig()
 	g_ini.SetInt("Menu", "fps_overlay", g_ui.fpsOverlay ? 1 : 0);
 	g_ini.SetInt("Menu", "overlay_refresh_ms", g_ui.overlayRefreshMs);
 	g_ini.SetInt("Menu", "language", g_ui.language);
+	g_ini.SetInt("Menu", "disable_ui", g_ui.disableUi ? 1 : 0);
 }
 
 void MenuStart(const Ini &ini)
@@ -939,12 +955,17 @@ void MenuStart(const Ini &ini)
 	g_ui.fpsOverlay = ini.Bool("Menu", "fps_overlay", false);
 	g_ui.overlayRefreshMs = ini.Int("Menu", "overlay_refresh_ms", 500);
 	g_ui.language = ini.Int("Menu", "language", -1);
+	g_ui.disableUi = ini.Bool("Menu", "disable_ui", false);
 	if (g_ui.overlayRefreshMs < 200) g_ui.overlayRefreshMs = 200;
 	if (g_ui.overlayRefreshMs > 1000) g_ui.overlayRefreshMs = 1000;
 	if (g_ui.language < 0 || g_ui.language > 2) g_ui.language = g_english ? 2 : 0;
 	if (g_ui.language != 1 && g_english != (g_ui.language == 2)) g_ini.SetLanguage(g_ui.language == 2);
 	ini.SetInt("Menu", "language", g_ui.language);
-	if (!ini.Bool("Menu", "enabled", true)) return;
+	ini.SetInt("Menu", "disable_ui", g_ui.disableUi ? 1 : 0);
+	if (g_ui.disableUi || !ini.Bool("Menu", "enabled", true)) {
+		Log("Menu: disabled (disable_ui=%d, enabled=%d)", g_ui.disableUi ? 1 : 0, ini.Bool("Menu", "enabled", true) ? 1 : 0);
+		return;
+	}
 	SpikeProfilerInit();
 	if (ini.Bool("SpikeProfiler", "enabled", false)) SpikeProfilerStart();
 	CloseHandle(CreateThread(nullptr, 0, HwMonitorThread, nullptr, 0, nullptr));
