@@ -1,57 +1,56 @@
 # ModernFpsBoost
 
-**Русский** | [English](README_EN.md)
+**English** | [Русский](README_RU.md)
 
-Глубокая оптимизация FPS для **GTA:SA 1.0 US** + **SA-MP 0.3.7 R1 / R2 / R3-1 / R4 / R5-1** и **0.3.DL-R1**.
-Каждый фикс вынесен в отдельную секцию `ModernFpsBoost.ini` (`enabled=1/0`) и управляется прямо в игре через меню **F9**.
+Deep CPU/FPS optimization suite for **GTA:SA 1.0 US** + **SA-MP 0.3.7 R1 / R2 / R3-1 / R4 / R5-1** and **0.3.DL-R1**.
+Every optimization is an individual section in `ModernFpsBoost.ini` (`enabled=1/0`) and can be toggled live in-game via the **F9** menu.
 
-Разработчик: [Softik Inquisitor](https://vk.ru/miurawr)
+Author: [Softik Inquisitor](https://vk.ru/miurawr)
 
-## Скачать
+## Download
 
-* **Прямая ссылка (последняя сборка CI):** [ModernFpsBoost.asi](https://github.com/xKumorio/ModernFpsBoost/releases/latest/download/ModernFpsBoost.asi)
-* **Страница релизов:** [Releases](https://github.com/xKumorio/ModernFpsBoost/releases)
-* **Сборки из исходников:** [GitHub Actions](https://github.com/xKumorio/ModernFpsBoost/actions)
+* **Direct download (latest CI build):** [ModernFpsBoost.asi](https://github.com/xKumorio/ModernFpsBoost/releases/latest/download/ModernFpsBoost.asi)
+* **Releases page:** [Releases](https://github.com/xKumorio/ModernFpsBoost/releases)
+* **CI builds from source:** [GitHub Actions](https://github.com/xKumorio/ModernFpsBoost/actions)
 
-### Установка
-1. Поместите `ModernFpsBoost.asi` в корневую папку GTA:SA (рядом с `gta_sa.exe`).
-2. `ModernFpsBoost.ini` со всеми описаниями создастся автоматически при первом запуске.
-3. В игре нажмите **F9**, чтобы открыть меню настроек, живую статистику фиксов и встроенные профайлеры.
+### Installation
+1. Drop `ModernFpsBoost.asi` into your GTA:SA root folder (next to `gta_sa.exe`).
+2. `ModernFpsBoost.ini` is generated automatically on first launch.
+3. To switch everything to English (menu + `.ini` comments), set `english=1` under `[Language]` at the very top of `ModernFpsBoost.ini` (or toggle **Language -> English** in the **F9 -> Settings** tab). On next launch, `.ini` comments rewrite to English automatically while preserving all your settings.
+4. Press **F9** in-game to open the settings menu, live fix stats, and built-in Lua / SA-MP / GTA / Stutter profilers.
 
-## Скриншоты меню (F9)
+## In-Game Menu (F9)
 
-![Оптимизации](docs/screen_fixes.jpg)
-![Lua профайлер](docs/screen_lua_profiler.jpg)
-![Профайлер GTA и SA-MP](docs/screen_profiler.jpg)
+![Optimizations](docs/screen_fixes.jpg)
+![Lua profiler](docs/screen_lua_profiler.jpg)
+![GTA and SA-MP profiler](docs/screen_profiler.jpg)
 
-## Основные оптимизации
+## Key Optimizations
 
-* **GTA:SA (SSE2 / SSE3 / SSE4.1 и движок):**
-  * Коллизии лучей, сфер, треугольников, боксов и отрезков на SSE2 (`ColTriSSE`, `ColBoxSSE`, `ColLinesSSE`, `ColPlaneCache`)
-  * Матрицы RenderWare и `CMatrix`, фрустум камеры, скиннинг и скелетная анимация на SSE2 (`MatrixSSE`, `CMatrixSSE`, `FrustumSSE`, `AnimMathSSE`, `AnimBlendSSE`, `FrameSyncFast`, `SkinMatrixSSE`)
-  * Математика частиц `Fx_c`, `atan2`, `floor/ceil` (SSE4.1), `(int)float` (SSE3), `stricmp` (`FxParticlesSSE`, `FastAtan2SSE`, `FloorSSE4`, `FtolSSE3`, `FastStricmpSSE`)
-  * Отключение программного CPU-occlusion 2004 года (`OcclusionOff`), расширенный пул ОЗУ стриминга до 3.5 ГБ с авто-проверкой LAA (`StreamMemBoost`), бюджет распаковки (`StreamBudget`), O(1) поиск моделей и TXD с поддержкой FLA (`ModelNameLookup`, `TxdNameLookup`), отключение отладочных QPC-таймеров Rockstar (`DebugTimerOff`)
-  * Умный опрос очереди сообщений Windows с мгновенным пробуждением по `GetInputState` (`MessagePumpFix`), троттлинг `SetCursorPos` (`CursorCenterFix`), батчинг радара (`RadarBatch`), кеш отражений машин (`EnvMapCache`), LOD машин и дальность прорисовки (`VehicleLod`, `DrawDistance`, `PedDrawDistance`)
-* **SA-MP (все 6 версий: 0.3.7 R1–R5 и 0.3.DL-R1):**
-  * Кеширование текста `ID3DXFont::DrawText` и шрифтов материалов (`TextCache`, `MaterialFontCache`)
-  * Батчинг полосок HP/брони в один вызов `DrawPrimitiveUP` (`HealthBarBatch`), лёгкий StateBlock вместо `D3DSBT_ALL` (`SampStateBlockFix`), ленивый `Begin/End` тегов (`PlayerTagState`)
-  * Быстрый `CObjectPool::DrawLast` без обнуления 8 КБ и пузырьковой сортировки (`ObjectDrawLastFast`), SSE2-проверка 3D-текста на объектах (`ObjectMatTextFast`), отсечение объектов и ганг-зон вне экрана (`SampObjectCull`, `GangZoneCull`)
-  * Кеш проверки видимости ников (`NametagLOSCache`), кеш поиска объектов и аксессуаров (`ObjectFindCache`, `AccessoryFindCache`), кеш `VirtualProtect` (`UnprotectCache`), кеш опроса F1/F5/F10 (`SampKeyPollCache`), снятие фризов `Sleep(1)` при загрузке моделей (`SampModelWait`)
-* **Arizona RP (автоматически активируются и отображаются во вкладке «Arizona» только на лаунчере Arizona):**
-  * Ускорение MinGW SJLJ TLS без спинлоков (`ArizonaSjljTlsFast`), кеш `GetModuleHandleA` (`ArizonaModuleHandleCache`), кеш `GetFileAttributesA` (`ArizonaFileAttrCache`), кеш видимости 3D-текстов и ников в `_chat.asi` (`ArizonaChatLosCache`), O(1)-кеш `libPED::findPed` в `libcef.asi` (`ArizonaCefPedCache`) — всё универсально по сигнатурам/экспортам без привязки к оффсетам.
-* **Совместимость со сторонними модами:**
-  * Ускорение прослойки `SAMPFUNCS` (`SampfuncsDrawFast`), убран мёртвый цикл `CObject::Render` в `SilentPatchSA` (`SilentPatchObjectFix`), кеш `VirtualProtect` для `MoonLoader` и ASI-плагинов (`LuaMemProtectCache`, `AsiMemProtectCache`), фикс `Sleep(1)` в BASS (`AudioSleepFix`), отключение лога `RealSkybox` (`SkyboxLogOff`).
+* **GTA:SA Engine (SSE2 / SSE3 / SSE4.1):**
+  * Ray, sphere, triangle, box, and camera line collisions rewritten in SSE2 (`ColTriSSE`, `ColBoxSSE`, `ColLinesSSE`, `ColPlaneCache`) with full `OpenSAA` / `LimitAdjuster` / `0.3.DL` compatibility
+  * RenderWare & `CMatrix` math, camera frustum culling, ped skinning, and skeleton animation blending in SSE2 (`MatrixSSE`, `CMatrixSSE`, `FrustumSSE`, `AnimMathSSE`, `AnimBlendSSE`, `FrameSyncFast`, `SkinMatrixSSE`)
+  * `Fx_c` particle math, `atan2`, `floor/ceil` (SSE4.1), `(int)float` (SSE3), `stricmp` (`FxParticlesSSE`, `FastAtan2SSE`, `FloorSSE4`, `FtolSSE3`, `FastStricmpSSE`)
+  * Disables legacy 2004 PS2 CPU software occlusion (`OcclusionOff`), expands streaming RAM pool up to 3.5 GB with automatic LAA check (`StreamMemBoost`), per-frame unpack budget (`StreamBudget`), O(1) model name table (`ModelNameLookup`)
+  * Smart Windows message pump with instant `GetInputState` wakeup (`MessagePumpFix`), `SetCursorPos` throttling (`CursorCenterFix`), batched radar rendering (`RadarBatch`), vehicle env-map cache (`EnvMapCache`), distant vehicle LODs and draw distance (`VehicleLod`, `DrawDistance`, `PedDrawDistance`)
+* **SA-MP (all 6 versions: 0.3.7 R1-R5 and 0.3.DL-R1):**
+  * Bit-exact `ID3DXFont::DrawText` layout cache and material font reuse (`TextCache`, `MaterialFontCache`)
+  * Batched overhead HP/armor bars in 1 `DrawPrimitiveUP` per frame (`HealthBarBatch`), targeted UI StateBlock replacing `D3DSBT_ALL` (`SampStateBlockFix`), lazy nametag `Begin/End` (`PlayerTagState`)
+  * Fast `CObjectPool::DrawLast` without 8 KB stack zeroing or O(N^2) bubble sort (`ObjectDrawLastFast`), branchless SSE2 material-text scan (`ObjectMatTextFast`), off-screen object and gang zone culling (`SampObjectCull`, `GangZoneCull`)
+  * Nametag LOS raycast cache (`NametagLOSCache`), object & accessory lookup caches (`ObjectFindCache`, `AccessoryFindCache`), `VirtualProtect` cache (`UnprotectCache`), F1/F5/F10 key poll cache (`SampKeyPollCache`), removal of main-thread `Sleep(1)` model waits (`SampModelWait`)
+* **Third-Party Mod Compatibility:**
+  * `SAMPFUNCS` draw-call bypass (`SampfuncsDrawFast`), dead loop removal in `SilentPatchSA` `CObject::Render` (`SilentPatchObjectFix`), `VirtualProtect` caching for `MoonLoader` and ASI plugins (`LuaMemProtectCache`, `AsiMemProtectCache`), BASS audio `Sleep(1)` offload (`AudioSleepFix`), `RealSkybox` disk log suppression (`SkyboxLogOff`).
 
-## Сборка из исходников
+## Building from Source
 
-Требуется Visual Studio 2022 (компонент C++ x86):
+Requires Visual Studio 2022 (C++ x86 build tools):
 
 ```bat
 build.bat
 ```
 
-Готовый файл появится в `build\ModernFpsBoost.asi`.
+Output binary: `build\ModernFpsBoost.asi`.
 
 ---
 
-© 2026 [Softik Inquisitor](https://vk.ru/miurawr). Все права защищены.
+(c) 2026 [Softik Inquisitor](https://vk.ru/miurawr). All rights reserved.
