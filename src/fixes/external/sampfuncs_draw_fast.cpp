@@ -17,6 +17,8 @@
 
 static DWORD g_sfDispatch, g_sfDipCheckAt, g_sfTable;
 static bool g_sfDipHas = true;
+static bool g_sfTried = false;
+static int g_sfTickTries = 0;
 static BYTE g_sfHas[128]; // per D3D9 device method: some SF plugin handles it (1 until the first walk)
 
 // MSVC std::map node: left +0, parent +4, right +8, isnil +0xD, key +0x10, value +0x14
@@ -119,9 +121,16 @@ static void RefreshSfHandlers(BYTE *obj)
 	memcpy(g_sfHas, has, sizeof(has));
 }
 
+static void TryAttachSf();
+
 void SampfuncsDrawFastTick()
 {
-	if (!g_sfTable || !IsReadableRange((void *)g_sfTable, sizeof(void *))) return;
+	if (!g_sfTable) {
+		if (!g_sfTried && g_fixSampfuncsDrawFast.enabled && ++g_sfTickTries <= 20)
+			TryAttachSf();
+		return;
+	}
+	if (!IsReadableRange((void *)g_sfTable, sizeof(void *))) return;
 	BYTE *obj = *(BYTE **)g_sfTable;
 	if (obj) RefreshSfHandlers(obj);
 }
@@ -139,20 +148,45 @@ static bool __fastcall hkSfDispatchDip(BYTE *obj, void *, int id, void *a, void 
 	return ((bool(__thiscall *)(BYTE *, int, void *, void *, void *, void *, void *, void *))g_sfDispatch)(obj, id, a, b, c, d, e, f);
 }
 
+struct SfBuild {
+	const char *name;
+	DWORD siteRva;
+	DWORD tableRva;
+	DWORD dispatchRva;
+	DWORD vtRva;
+	DWORD realVarRva;
+	DWORD dipRva;
+	DWORD wrappers[27];
+};
+
+static const SfBuild kSfBuilds[] = {
+	{
+		"5.4.1 (R1)",
+		0x338E8, 0x115854, 0x32B48, 0xD15CC, 0x11723C, 0x338A9,
+		{ 0x36A13, 0x35248, 0x356F0, 0x36D97, 0x360A7, 0x36012, 0x3565B, 0x35A68, 0x364CA, 0x34BDF, 0x35118,
+		  0x368E3, 0x36978, 0x365F4, 0x3668F, 0x339A5, 0x338A9, 0x33A40, 0x3391E, 0x36AA8, 0x35E61, 0x36B37, 0x36C61,
+		  0x367AD, 0x35F83, 0x3626A, 0x36394 }
+	},
+	{
+		"5.5.1 (R3-1)",
+		0x34050, 0x1137EC, 0x332E7, 0xD22A4, 0x1151CC, 0x34007,
+		{ 0x37637, 0x35C1E, 0x3613D, 0x37A1B, 0x36BC6, 0x36B1B, 0x36092, 0x3650F, 0x3704A, 0x354E6, 0x35AC0,
+		  0x374D9, 0x37584, 0x371A0, 0x37253, 0x3412E, 0x34007, 0x341E1, 0x3408F, 0x376E2, 0x36951, 0x37772, 0x378B5,
+		  0x37373, 0x36A8B, 0x36DA1, 0x36EE4 }
+	},
+};
+
 // state/draw methods (including DrawIndexedPrimitive = 82): proxy vtable entries -> thunks
-static void PatchProxyVtable(BYTE *sf)
+static void PatchProxyVtable(BYTE *sf, const SfBuild &b)
 {
 	static const BYTE methods[] = { 44, 45, 46, 47, 49, 51, 53, 55, 57, 58, 64, 65, 67, 69, 75, 81, 82, 83, 84, 87, 89, 92, 94, 100, 104, 107, 109 };
-	static const DWORD wrappers[] = { 0x36A13, 0x35248, 0x356F0, 0x36D97, 0x360A7, 0x36012, 0x3565B, 0x35A68, 0x364CA, 0x34BDF, 0x35118,
-	                                  0x368E3, 0x36978, 0x365F4, 0x3668F, 0x339A5, 0x338A9, 0x33A40, 0x3391E, 0x36AA8, 0x35E61, 0x36B37, 0x36C61,
-	                                  0x367AD, 0x35F83, 0x3626A, 0x36394 };
 	const int nm = sizeof(methods);
 	memset(g_sfHas, 1, sizeof(g_sfHas));
-	DWORD *vt = (DWORD *)(sf + 0xD15CC); // SF's IDirect3DDevice9 proxy vtable
-	DWORD realVar = (DWORD)sf + 0x11723C; // SF's pointer to the real device
+	DWORD *vt = (DWORD *)(sf + b.vtRva); // SF's IDirect3DDevice9 proxy vtable
+	DWORD realVar = (DWORD)sf + b.realVarRva; // SF's pointer to the real device
 	if (!InModule((HMODULE)sf, vt) || !IsReadableRange(vt, 128 * sizeof(DWORD)) ||
 	    !InModule((HMODULE)sf, (void *)realVar) || !IsReadableRange((void *)realVar, 4) ||
-	    vt[82] != (DWORD)sf + 0x338A9) {
+	    vt[82] != (DWORD)sf + b.dipRva) {
 		Log("SampfuncsDrawFast: proxy vtable not found - only DrawIndexedPrimitive");
 		return;
 	}
@@ -162,7 +196,7 @@ static void PatchProxyVtable(BYTE *sf)
 	int done = 0;
 	for (int k = 0; k < nm; k++) {
 		int i = methods[k];
-		if (vt[i] != (DWORD)sf + wrappers[k]) continue; // someone else's entry: leave it
+		if (vt[i] != (DWORD)sf + b.wrappers[k]) continue; // someone else's entry: leave it
 		orig[i] = vt[i];
 		BYTE *t = code + 64 * k, *p = t;
 		*p++ = 0x80; *p++ = 0x3D; *(DWORD *)p = (DWORD)&g_sfHas[i]; p += 4; *p++ = 0x00; // cmp byte [has_i], 0
@@ -180,28 +214,43 @@ static void PatchProxyVtable(BYTE *sf)
 		if (PatchBytes((DWORD)&vt[i], nullptr, &thunk, 4)) done++;
 	}
 	FlushInstructionCache(GetCurrentProcess(), code, 64 * nm);
-	Log("SampfuncsDrawFast: %d/%d state and draw methods skip SF while no plugin handles them", done, nm);
+	Log("SampfuncsDrawFast: %d/%d state and draw methods skip SF while no plugin handles them (%s)", done, nm, b.name);
+}
+
+static void TryAttachSf()
+{
+	if (g_sfTried) return;
+	BYTE *sf = (BYTE *)GetModuleHandleA("SAMPFUNCS.asi");
+	if (!sf) return;
+	g_sfTried = true;
+	const SfBuild *matched = nullptr;
+	for (const SfBuild &b : kSfBuilds) {
+		BYTE *site = sf + b.siteRva;
+		DWORD table = (DWORD)sf + b.tableRva;
+		if (InModule((HMODULE)sf, site + 8) && IsReadableRange(site - 6, 16) &&
+		    InModule((HMODULE)sf, (void *)table) && IsReadableRange((void *)table, 4) &&
+		    site[-6] == 0x8B && site[-5] == 0x0D && *(DWORD *)(site - 4) == table &&
+		    site[0] == 0x6A && site[1] == 0x52 && IsCallTo(site + 2, (DWORD)sf + b.dispatchRva)) {
+			matched = &b;
+			break;
+		}
+	}
+	if (!matched) {
+		Log("SampfuncsDrawFast: SAMPFUNCS.asi is another version - skipped");
+		return;
+	}
+	BYTE *site = sf + matched->siteRva;
+	g_sfDispatch = (DWORD)sf + matched->dispatchRva;
+	g_sfTable = (DWORD)sf + matched->tableRva;
+	if (!RedirectCall(site + 2, hkSfDispatchDip)) return;
+	g_fixSampfuncsDrawFast.active = true;
+	Log("SampfuncsDrawFast: DrawIndexedPrimitive skips the SF dispatcher while no plugin handles it (%s)", matched->name);
+	PatchProxyVtable(sf, *matched);
 }
 
 static bool Apply(BYTE *)
 {
-	BYTE *sf = (BYTE *)GetModuleHandleA("SAMPFUNCS.asi");
-	if (!sf) return true; // no SAMPFUNCS (it loads before samp.dll): nothing to do
-	BYTE *site = sf + 0x338E8; // push 0x52; call dispatcher (after mov ecx, [event table])
-	DWORD table = (DWORD)sf + 0x115854;
-	if (!InModule((HMODULE)sf, site + 8) || !IsReadableRange(site - 6, 16) ||
-	    !InModule((HMODULE)sf, (void *)table) || !IsReadableRange((void *)table, 4) ||
-	    site[-6] != 0x8B || site[-5] != 0x0D || *(DWORD *)(site - 4) != table || site[0] != 0x6A || site[1] != 0x52 ||
-	    !IsCallTo(site + 2, (DWORD)sf + 0x32B48)) {
-		Log("SampfuncsDrawFast: SAMPFUNCS.asi is another version - skipped");
-		return true;
-	}
-	g_sfDispatch = (DWORD)sf + 0x32B48;
-	g_sfTable = table;
-	if (!RedirectCall(site + 2, hkSfDispatchDip)) return true;
-	g_fixSampfuncsDrawFast.active = true;
-	Log("SampfuncsDrawFast: DrawIndexedPrimitive skips the SF dispatcher while no plugin handles it");
-	PatchProxyVtable(sf);
+	TryAttachSf();
 	return true;
 }
 

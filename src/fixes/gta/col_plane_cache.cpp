@@ -25,15 +25,28 @@ static void Apply()
 	BYTE push[5] = { 0x68 }, mov[5] = { 0xB9 };
 	memcpy(push + 1, &bytes, 4);
 	memcpy(mov + 1, &bytes, 4);
-	static const BYTE oldPush[] = { 0x68, 0x58, 0x02, 0x00, 0x00 }, oldMov[] = { 0xB9, 0x58, 0x02, 0x00, 0x00 };
-	if (memcmp((void *)0x416260, oldPush, 5) || memcmp((void *)0x41629B, oldMov, 5)) {
-		Log("ColPlaneCache: CCollision::Init bytes differ (patched by another mod?) - skipped");
+	const BYTE *pPush = (const BYTE *)0x416260;
+	const BYTE *pMov  = (const BYTE *)0x41629B;
+	if (pPush[0] != 0x68 || pMov[0] != 0xB9) {
+		Log("ColPlaneCache: CCollision::Init bytes differ (%02X / %02X, patched by another mod?) - skipped", pPush[0], pMov[0]);
+		return;
+	}
+	DWORD curPush = *(const DWORD *)(pPush + 1);
+	DWORD curMov  = *(const DWORD *)(pMov + 1);
+	if (curPush != curMov || curPush < 600 || (curPush % 12) != 0) {
+		Log("ColPlaneCache: CCollision::Init unexpected cache size (%lu / %lu) - skipped", curPush, curMov);
+		return;
+	}
+	DWORD curModels = curPush / 12;
+	if (curModels >= (DWORD)g_size) {
+		g_fixColPlaneCache.active = true;
+		Log("ColPlaneCache: already raised to %lu col models by another mod (target=%d)", curModels, g_size);
 		return;
 	}
 	PatchBytes(0x416260, nullptr, push, 5);
 	PatchBytes(0x41629B, nullptr, mov, 5);
 	g_fixColPlaneCache.active = true;
-	Log("ColPlaneCache: triangle plane cache 50 -> %d col models", g_size);
+	Log("ColPlaneCache: triangle plane cache %lu -> %d col models", curModels, g_size);
 }
 
 static const Param kParams[] = {

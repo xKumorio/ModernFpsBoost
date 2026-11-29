@@ -33,27 +33,55 @@ static void TryPatch(bool finalTry)
 
 	g_done = true;
 	BYTE *fn = (BYTE *)(0x59F185 + *(const int32_t *)(entry + 1));
-	if (!IsReadableRange(fn, 0x1B0)) {
+	if (!IsReadableRange(fn, 8)) {
+		Log("SilentPatchObjectFix: target outside readable region - skipped");
+		return;
+	}
+	// Newer SilentPatch builds (e.g. Arizona RP) install an 8-byte wrapper: push ecx; call realHook; pop ecx; ret
+	if (fn[0] == 0x51 && fn[1] == 0xE8 && fn[6] == 0x59 && fn[7] == 0xC3)
+		fn = fn + 6 + *(const int32_t *)(fn + 2);
+
+	if (!IsReadableRange(fn, 0x220)) {
 		Log("SilentPatchObjectFix: target outside readable region - skipped");
 		return;
 	}
 
-	static const BYTE kLoopHead[14] = { 0x8D, 0xB5, 0xF0, 0xF7, 0xFF, 0xFF, 0xBF, 0x00, 0x01, 0x00, 0x00, 0x8B, 0xCE, 0xE8 };
-	static const BYTE kLoopTail[8]  = { 0x83, 0xC6, 0x08, 0x83, 0xEF, 0x01, 0x75, 0xF1 };
-	static const BYTE kXorEsi[2]    = { 0x33, 0xF6 };
-	static const BYTE kRestore[6]   = { 0x33, 0xC0, 0x85, 0xF6, 0x74, 0x15 };
+	// Build A (classic SilentPatch): 26-byte non-inlined constructor loop at +0x4D..+0x66
+	static const BYTE kLoopHeadA[14] = { 0x8D, 0xB5, 0xF0, 0xF7, 0xFF, 0xFF, 0xBF, 0x00, 0x01, 0x00, 0x00, 0x8B, 0xCE, 0xE8 };
+	static const BYTE kLoopTailA[8]  = { 0x83, 0xC6, 0x08, 0x83, 0xEF, 0x01, 0x75, 0xF1 };
+	static const BYTE kXorEsi[2]     = { 0x33, 0xF6 };
+	static const BYTE kRestoreA[6]   = { 0x33, 0xC0, 0x85, 0xF6, 0x74, 0x15 };
 
-	if (memcmp(fn + 0x4D, kLoopHead, sizeof(kLoopHead)) != 0 ||
-	    memcmp(fn + 0x5F, kLoopTail, sizeof(kLoopTail)) != 0 ||
-	    memcmp(fn + 0x72, kXorEsi, sizeof(kXorEsi)) != 0 ||
-	    memcmp(fn + 0x19B, kRestore, sizeof(kRestore)) != 0) {
+	// Build B (newer / Arizona SilentPatch): 40-byte inlined zero-init loop at +0x4D..+0x74
+	static const BYTE kLoopHeadB[13] = { 0x8D, 0x85, 0xF0, 0xF7, 0xFF, 0xFF, 0xB9, 0x00, 0x01, 0x00, 0x00, 0xEB, 0x06 };
+	static const BYTE kLoopBodyB[21] = {
+		0xC7, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x8D, 0x40, 0x08,
+		0xC7, 0x40, 0xFC, 0x00, 0x00, 0x00, 0x00,
+		0x83, 0xE9, 0x01,
+		0x75, 0xEB
+	};
+	static const BYTE kRestoreB[6]   = { 0x33, 0xD2, 0x85, 0xF6, 0x74, 0x22 };
+
+	size_t nopLen = 0;
+	if (memcmp(fn + 0x4D, kLoopHeadA, sizeof(kLoopHeadA)) == 0 &&
+	    memcmp(fn + 0x5F, kLoopTailA, sizeof(kLoopTailA)) == 0 &&
+	    memcmp(fn + 0x72, kXorEsi, sizeof(kXorEsi)) == 0 &&
+	    memcmp(fn + 0x19B, kRestoreA, sizeof(kRestoreA)) == 0) {
+		nopLen = 26;
+	} else if (memcmp(fn + 0x4D, kLoopHeadB, sizeof(kLoopHeadB)) == 0 &&
+	           memcmp(fn + 0x60, kLoopBodyB, sizeof(kLoopBodyB)) == 0 &&
+	           memcmp(fn + 0x80, kXorEsi, sizeof(kXorEsi)) == 0 &&
+	           memcmp(fn + 0x1ED, kRestoreB, sizeof(kRestoreB)) == 0) {
+		nopLen = 40;
+	} else {
 		Log("SilentPatchObjectFix: SilentPatch build mismatch - skipped");
 		return;
 	}
 
-	BYTE nops[26];
-	memset(nops, 0x90, sizeof(nops));
-	g_fixSilentPatchObjectFix.active = PatchBytes((DWORD)(fn + 0x4D), nullptr, nops, sizeof(nops));
+	BYTE nops[40];
+	memset(nops, 0x90, nopLen);
+	g_fixSilentPatchObjectFix.active = PatchBytes((DWORD)(fn + 0x4D), nullptr, nops, nopLen);
 	Log(g_fixSilentPatchObjectFix.active
 	        ? "SilentPatchObjectFix: removed 256x zero-init loop in SilentPatch CObject::Render"
 	        : "SilentPatchObjectFix: patch failed");

@@ -34,12 +34,19 @@ static void __cdecl hkTagLoop()
 static bool Apply(BYTE *)
 {
 	BYTE *p = SampAt(S_TAG_LOOP_SITE);
-	g_tagLoop = (DWORD)SampAt(S_TAG_LOOP);
-	if (!p || !g_tagLoop || !IsCallTo(p, g_tagLoop)) {
+	DWORD expected = (DWORD)SampAt(S_TAG_LOOP);
+	if (!p || !expected || p[0] != 0xE8) {
 		Log("ObjectPrefetch: nametag loop call is not original - skipped");
 		return true;
 	}
-	if ((g_fixObjectPrefetch.active = RedirectCall(p, hkTagLoop))) Log("ObjectPrefetch: nametag loop prefetched");
+	bool chained = !IsCallTo(p, expected);
+	g_tagLoop = chained ? (DWORD)(p + 5 + *(const int32_t *)(p + 1)) : expected;
+	if ((g_fixObjectPrefetch.active = RedirectCall(p, hkTagLoop))) {
+		if (chained)
+			Log("ObjectPrefetch: nametag loop prefetched (chained -> %08lX)", g_tagLoop);
+		else
+			Log("ObjectPrefetch: nametag loop prefetched");
+	}
 	return true;
 }
 

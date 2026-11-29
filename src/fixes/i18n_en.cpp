@@ -436,7 +436,7 @@ static const FixEn kFixEn[] = {
 		"SampRotationSSE",
 		"Object rotation math (experimental)",
 		"experimental",
-		"SA-MP R1 object rotation: 3 sin/cos pairs computed in SSE with tiny approximation error.",
+		"SA-MP object rotation (R1-R5 / 0.3.DL): 3 sin/cos pairs computed in SSE with tiny approximation error.",
 		"When rotating objects, SA-MP executes three fsin and three fcos instructions. SSE computes all three angles in parallel (benchmark matrix error < 0.000001, not bit-exact). Angles outside [-360, 360], unsupported FPU modes, and non-main threads fall back to original.",
 	},
 	{
