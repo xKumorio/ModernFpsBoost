@@ -96,20 +96,25 @@ static DWORD WINAPI PlayThread(LPVOID)
 			LeaveCriticalSection(&g_playLock);
 			if (!havePlay && !have3d) break;
 			if (havePlay) {
-				oChannelPlay(play.handle, play.restart);
+				__try {
+					if (oChannelPlay) oChannelPlay(play.handle, play.restart);
+				} __except (EXCEPTION_EXECUTE_HANDLER) {}
 				g_playingNow = 0;
 			} else {
-				if (oSet3DPosition && (p3d.hasPos || p3d.hasVel || p3d.hasFront || p3d.hasTop)) {
-					oSet3DPosition(p3d.hasPos ? &p3d.pos : nullptr,
-					               p3d.hasVel ? &p3d.vel : nullptr,
-					               p3d.hasFront ? &p3d.front : nullptr,
-					               p3d.hasTop ? &p3d.top : nullptr);
-				}
-				if (oApply3D && p3d.needApply) oApply3D();
+				__try {
+					if (oSet3DPosition && (p3d.hasPos || p3d.hasVel || p3d.hasFront || p3d.hasTop)) {
+						oSet3DPosition(p3d.hasPos ? &p3d.pos : nullptr,
+						               p3d.hasVel ? &p3d.vel : nullptr,
+						               p3d.hasFront ? &p3d.front : nullptr,
+						               p3d.hasTop ? &p3d.top : nullptr);
+					}
+					if (oApply3D && p3d.needApply) oApply3D();
+				} __except (EXCEPTION_EXECUTE_HANDLER) {}
 				InterlockedExchange(&g_workerBusy3D, 0);
 			}
 		}
 	}
+	return 0;
 }
 
 static bool IsQueued(DWORD handle)
@@ -215,8 +220,9 @@ static void PlayOffTheGameThread()
 {
 	HMODULE ml = GetModuleHandleA("MoonLoader.asi");
 	if (!ml) return;
-	InitializeCriticalSection(&g_playLock);
 	g_playEvent = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+	if (!g_playEvent) return;
+	InitializeCriticalSection(&g_playLock);
 	// the hooks that keep the order go in first; the play hook last, once the worker exists
 	if (!PatchIat(ml, "bass.dll", "BASS_ChannelStop", (void *)hkChannelStop, (void **)&oChannelStop) ||
 	    !PatchIat(ml, "bass.dll", "BASS_ChannelPause", (void *)hkChannelPause, (void **)&oChannelPause) ||
@@ -250,21 +256,38 @@ static bool Apply(BYTE *)
 	PlayOffTheGameThread();
 	HMODULE kb = GetModuleHandleA("kernelbase.dll");
 	BYTE *f = kb ? (BYTE *)GetProcAddress(kb, "Sleep") : nullptr;
-	static const BYTE pad[] = { 0xCC, 0xCC, 0xCC, 0xCC, 0xCC }, nop[] = { 0x90, 0x90, 0x90, 0x90, 0x90 };
-	if (!f || !IsReadableRange(f - 5, 7) || f[0] != 0x8B || f[1] != 0xFF || (memcmp(f - 5, pad, 5) && memcmp(f - 5, nop, 5))) {
+	if (!f || !IsReadableRange(f - 5, 10) ||
+	    f[0] != 0x8B || f[1] != 0xFF || f[2] != 0x55 || f[3] != 0x8B || f[4] != 0xEC) {
 		Log("AudioSleepFix: KernelBase!Sleep is not hot-patchable - skipped");
 		return true;
+	}
+	for (int i = -5; i < 0; i++) {
+		if (f[i] != 0xCC && f[i] != 0x90) {
+			Log("AudioSleepFix: KernelBase!Sleep padding mismatch - skipped");
+			return true;
+		}
 	}
 	g_sleepCont = (DWORD)f + 2;
 	BYTE jmp[5] = { 0xE9 };
 	*(int32_t *)(jmp + 1) = Rel32(f - 5, hkSleep);
-	static const BYTE back[2] = { 0xEB, 0xF9 }; // jmp -7: to the long jump in the padding
-	DWORD old;
-	if (!VirtualProtect(f - 5, 7, PAGE_EXECUTE_READWRITE, &old)) return true;
-	memcpy(f - 5, jmp, 5);
-	*(volatile WORD *)f = *(const WORD *)back; // one aligned-enough 2-byte store replaces mov edi, edi
-	VirtualProtect(f - 5, 7, old, &old);
-	FlushInstructionCache(GetCurrentProcess(), f - 5, 7);
+	bool patched = false;
+	__try {
+		DWORD old = 0;
+		if (VirtualProtect(f - 5, 7, PAGE_EXECUTE_READWRITE, &old)) {
+			memcpy(f - 5, jmp, 5);
+			FlushInstructionCache(GetCurrentProcess(), f - 5, 5);
+			const short prev = _InterlockedCompareExchange16((volatile short *)f, (short)0xF9EB, (short)0xFF8B);
+			VirtualProtect(f - 5, 7, old, &old);
+			FlushInstructionCache(GetCurrentProcess(), f - 5, 7);
+			patched = (prev == (short)0xFF8B);
+		}
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		patched = false;
+	}
+	if (!patched) {
+		Log("AudioSleepFix: KernelBase!Sleep hotpatch failed - skipped");
+		return true;
+	}
 	g_fixAudioSleepFix.active = true;
 	Log("AudioSleepFix: BASS waits on the game thread no longer sleep a timer tick");
 	return true;

@@ -19,18 +19,31 @@ namespace {
 using GetModuleHandleA_t = HMODULE(WINAPI *)(LPCSTR);
 static GetModuleHandleA_t oGetModuleHandleA;
 
+typedef VOID(CALLBACK *LdrDllNotifyFn)(ULONG reason, const void *data, PVOID ctx);
+typedef LONG(NTAPI *LdrRegisterDllNotification_t)(ULONG flags, LdrDllNotifyFn fn, PVOID ctx, PVOID *cookie);
+static PVOID g_ldrCookie = nullptr;
+static volatile LONG g_dllEpoch = 1;
+static DWORD g_startTick = 0;
+
+static VOID CALLBACK OnDllNotify(ULONG, const void *, PVOID)
+{
+	InterlockedIncrement(&g_dllEpoch);
+}
+
 static int g_ttlMs = 500;
 static unsigned g_calls, g_hits;
 
 static constexpr int kSlotCount = 256;
 static constexpr int kSlotMask  = kSlotCount - 1;
 static constexpr int kMaxName   = 128;
+static constexpr DWORD kStartupGraceMs = 8000;
 
 struct ModSlot {
 	uint32_t hash;
 	uint16_t len;
 	bool used;
 	bool confirmed;
+	LONG epoch;
 	DWORD time;
 	HMODULE mod;
 	DWORD lastErr;
@@ -79,14 +92,18 @@ static HMODULE WINAPI hkGetModuleHandleA(LPCSTR name)
 	if (g_ttlMs <= 0 || GetCurrentThreadId() != g_mainThread)
 		return oGetModuleHandleA(name);
 
+	const DWORD now = GetTickCount();
+	if ((now - g_startTick) < kStartupGraceMs)
+		return oGetModuleHandleA(name);
+
 	uint32_t hash = 0;
 	uint16_t len = 0;
 	if (!HashName(name, hash, len))
 		return oGetModuleHandleA(name);
 
 	g_calls++;
-	const DWORD now = GetTickCount();
 	const DWORD ttl = (DWORD)g_ttlMs;
+	const LONG epoch = g_dllEpoch;
 	const int idx0 = (int)(hash & kSlotMask);
 	const int idx1 = (idx0 + 1) & kSlotMask;
 
@@ -99,7 +116,7 @@ static HMODULE WINAPI hkGetModuleHandleA(LPCSTR name)
 		match = &g_slots[idx1];
 	}
 
-	if (match && (now - match->time) < ttl) {
+	if (match && match->epoch == epoch && (now - match->time) < ttl) {
 		if (match->confirmed) {
 			g_hits++;
 			if (!match->mod)
@@ -115,6 +132,7 @@ static HMODULE WINAPI hkGetModuleHandleA(LPCSTR name)
 			match->lastErr = err;
 			match->confirmed = false;
 		}
+		match->epoch = g_dllEpoch;
 		match->time = now;
 		return mod;
 	}
@@ -124,9 +142,9 @@ static HMODULE WINAPI hkGetModuleHandleA(LPCSTR name)
 
 	ModSlot *dst = match;
 	if (!dst) {
-		if (!g_slots[idx0].used || (now - g_slots[idx0].time) >= ttl)
+		if (!g_slots[idx0].used || g_slots[idx0].epoch != epoch || (now - g_slots[idx0].time) >= ttl)
 			dst = &g_slots[idx0];
-		else if (!g_slots[idx1].used || (now - g_slots[idx1].time) >= ttl)
+		else if (!g_slots[idx1].used || g_slots[idx1].epoch != epoch || (now - g_slots[idx1].time) >= ttl)
 			dst = &g_slots[idx1];
 		else
 			dst = (int32_t)(g_slots[idx0].time - g_slots[idx1].time) <= 0 ? &g_slots[idx0] : &g_slots[idx1];
@@ -136,6 +154,7 @@ static HMODULE WINAPI hkGetModuleHandleA(LPCSTR name)
 	dst->len = len;
 	dst->used = true;
 	dst->confirmed = false;
+	dst->epoch = g_dllEpoch;
 	dst->time = now;
 	dst->mod = mod;
 	dst->lastErr = err;
@@ -159,46 +178,50 @@ static bool InstallHotpatch(BYTE *fn)
 		}
 	}
 
-	if (hasPad) {
-		oGetModuleHandleA = (GetModuleHandleA_t)(fn + 2);
+	__try {
+		if (hasPad) {
+			oGetModuleHandleA = (GetModuleHandleA_t)(fn + 2);
+			DWORD oldProt = 0;
+			if (!VirtualProtect(fn - 5, 7, PAGE_EXECUTE_READWRITE, &oldProt))
+				return false;
+			BYTE jmp5[5];
+			jmp5[0] = 0xE9;
+			int32_t rel = Rel32(fn - 5, (const void *)hkGetModuleHandleA);
+			memcpy(jmp5 + 1, &rel, 4);
+			memcpy(fn - 5, jmp5, 5);
+			FlushInstructionCache(GetCurrentProcess(), fn - 5, 5);
+			const short prev = _InterlockedCompareExchange16((volatile short *)fn, (short)0xF9EB, (short)0xFF8B);
+			VirtualProtect(fn - 5, 7, oldProt, &oldProt);
+			FlushInstructionCache(GetCurrentProcess(), fn - 5, 7);
+			return prev == (short)0xFF8B;
+		}
+
+		BYTE *tramp = (BYTE *)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+		if (!tramp) return false;
+		memcpy(tramp, fn, 5);
+		tramp[5] = 0xE9;
+		int32_t back = Rel32(tramp + 5, fn + 5);
+		memcpy(tramp + 6, &back, 4);
+		FlushInstructionCache(GetCurrentProcess(), tramp, 10);
+		oGetModuleHandleA = (GetModuleHandleA_t)tramp;
+
 		DWORD oldProt = 0;
-		if (!VirtualProtect(fn - 5, 7, PAGE_EXECUTE_READWRITE, &oldProt))
-			return false;
+		if (!VirtualProtect(fn, 8, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+		long long curQ = 0, newQ = 0;
+		memcpy(&curQ, fn, 8);
+		newQ = curQ;
 		BYTE jmp5[5];
 		jmp5[0] = 0xE9;
-		int32_t rel = Rel32(fn - 5, (const void *)hkGetModuleHandleA);
+		int32_t rel = Rel32(fn, (const void *)hkGetModuleHandleA);
 		memcpy(jmp5 + 1, &rel, 4);
-		memcpy(fn - 5, jmp5, 5);
-		FlushInstructionCache(GetCurrentProcess(), fn - 5, 5);
-		_InterlockedCompareExchange16((volatile short *)fn, (short)0xF9EB, (short)0xFF8B);
-		VirtualProtect(fn - 5, 7, oldProt, &oldProt);
-		FlushInstructionCache(GetCurrentProcess(), fn - 5, 7);
-		return true;
+		memcpy(&newQ, jmp5, 5);
+		const long long prevQ = _InterlockedCompareExchange64((volatile long long *)fn, newQ, curQ);
+		VirtualProtect(fn, 8, oldProt, &oldProt);
+		FlushInstructionCache(GetCurrentProcess(), fn, 8);
+		return prevQ == curQ;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
 	}
-
-	BYTE *tramp = (BYTE *)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-	if (!tramp) return false;
-	memcpy(tramp, fn, 5);
-	tramp[5] = 0xE9;
-	int32_t back = Rel32(tramp + 5, fn + 5);
-	memcpy(tramp + 6, &back, 4);
-	FlushInstructionCache(GetCurrentProcess(), tramp, 10);
-	oGetModuleHandleA = (GetModuleHandleA_t)tramp;
-
-	DWORD oldProt = 0;
-	if (!VirtualProtect(fn, 8, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
-	long long curQ = 0, newQ = 0;
-	memcpy(&curQ, fn, 8);
-	newQ = curQ;
-	BYTE jmp5[5];
-	jmp5[0] = 0xE9;
-	int32_t rel = Rel32(fn, (const void *)hkGetModuleHandleA);
-	memcpy(jmp5 + 1, &rel, 4);
-	memcpy(&newQ, jmp5, 5);
-	_InterlockedCompareExchange64((volatile long long *)fn, newQ, curQ);
-	VirtualProtect(fn, 8, oldProt, &oldProt);
-	FlushInstructionCache(GetCurrentProcess(), fn, 8);
-	return true;
 }
 
 static void Load(const Ini &ini)
@@ -210,6 +233,15 @@ static void Load(const Ini &ini)
 
 static void Start()
 {
+	g_startTick = GetTickCount();
+
+	bool ldrOk = false;
+	if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+		auto regFn = (LdrRegisterDllNotification_t)GetProcAddress(ntdll, "LdrRegisterDllNotification");
+		if (regFn && regFn(0, OnDllNotify, nullptr, &g_ldrCookie) == 0)
+			ldrOk = true;
+	}
+
 	BYTE *fn = nullptr;
 	if (HMODULE kb = GetModuleHandleA("kernelbase.dll"))
 		fn = (BYTE *)GetProcAddress(kb, "GetModuleHandleA");
@@ -222,7 +254,7 @@ static void Start()
 		return;
 	}
 	g_fixArizonaModuleHandleCache.active = true;
-	Log("ArizonaModuleHandleCache: GetModuleHandleA cached on main thread (ttl_ms=%d)", g_ttlMs);
+	Log("ArizonaModuleHandleCache: GetModuleHandleA cached on main thread (ttl_ms=%d, ldrNotify=%d)", g_ttlMs, (int)ldrOk);
 }
 
 static void Report(std::string &out, double secs)

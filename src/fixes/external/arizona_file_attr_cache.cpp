@@ -22,10 +22,12 @@ static GetFileAttributesA_t oGetFileAttributesA;
 
 static int g_ttlMs = 500;
 static unsigned g_calls, g_hits;
+static DWORD g_startTick = 0;
 
 static constexpr int kSlotCount = 1024;
 static constexpr int kSlotMask  = kSlotCount - 1;
 static constexpr int kMaxPath   = 260;
+static constexpr DWORD kStartupGraceMs = 8000;
 
 struct FileAttrSlot {
 	uint32_t hash;
@@ -75,13 +77,16 @@ static DWORD WINAPI hkGetFileAttributesA(LPCSTR path)
 	if (!path || g_ttlMs <= 0 || GetCurrentThreadId() != g_mainThread)
 		return oGetFileAttributesA(path);
 
+	const DWORD now = GetTickCount();
+	if ((now - g_startTick) < kStartupGraceMs)
+		return oGetFileAttributesA(path);
+
 	uint32_t hash = 0;
 	uint16_t len = 0;
 	if (!HashPath(path, hash, len))
 		return oGetFileAttributesA(path);
 
 	g_calls++;
-	const DWORD now = GetTickCount();
 	const DWORD ttl = (DWORD)g_ttlMs;
 	const int idx0 = (int)(hash & kSlotMask);
 	const int idx1 = (idx0 + 1) & kSlotMask;
@@ -157,48 +162,52 @@ static bool InstallHotpatch(BYTE *fn)
 		}
 	}
 
-	if (hasPad) {
-		oGetFileAttributesA = (GetFileAttributesA_t)(fn + 2);
+	__try {
+		if (hasPad) {
+			oGetFileAttributesA = (GetFileAttributesA_t)(fn + 2);
+			DWORD oldProt = 0;
+			if (!VirtualProtect(fn - 5, 7, PAGE_EXECUTE_READWRITE, &oldProt))
+				return false;
+			BYTE jmp5[5];
+			jmp5[0] = 0xE9;
+			int32_t rel = Rel32(fn - 5, (const void *)hkGetFileAttributesA);
+			memcpy(jmp5 + 1, &rel, 4);
+			memcpy(fn - 5, jmp5, 5);
+			FlushInstructionCache(GetCurrentProcess(), fn - 5, 5);
+			// Single atomic 16-bit write replaces `mov edi, edi` (8B FF) with `jmp short -5` (EB F9).
+			const short prev = _InterlockedCompareExchange16((volatile short *)fn, (short)0xF9EB, (short)0xFF8B);
+			VirtualProtect(fn - 5, 7, oldProt, &oldProt);
+			FlushInstructionCache(GetCurrentProcess(), fn - 5, 7);
+			return prev == (short)0xFF8B;
+		}
+
+		// Fallback if no -5 padding (e.g. non-standard OS build): 10-byte trampoline + atomic 8-byte JMP.
+		BYTE *tramp = (BYTE *)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+		if (!tramp) return false;
+		memcpy(tramp, fn, 5);
+		tramp[5] = 0xE9;
+		int32_t back = Rel32(tramp + 5, fn + 5);
+		memcpy(tramp + 6, &back, 4);
+		FlushInstructionCache(GetCurrentProcess(), tramp, 10);
+		oGetFileAttributesA = (GetFileAttributesA_t)tramp;
+
 		DWORD oldProt = 0;
-		if (!VirtualProtect(fn - 5, 7, PAGE_EXECUTE_READWRITE, &oldProt))
-			return false;
+		if (!VirtualProtect(fn, 8, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+		long long curQ = 0, newQ = 0;
+		memcpy(&curQ, fn, 8);
+		newQ = curQ;
 		BYTE jmp5[5];
 		jmp5[0] = 0xE9;
-		int32_t rel = Rel32(fn - 5, (const void *)hkGetFileAttributesA);
+		int32_t rel = Rel32(fn, (const void *)hkGetFileAttributesA);
 		memcpy(jmp5 + 1, &rel, 4);
-		memcpy(fn - 5, jmp5, 5);
-		FlushInstructionCache(GetCurrentProcess(), fn - 5, 5);
-		// Single atomic 16-bit write replaces `mov edi, edi` (8B FF) with `jmp short -5` (EB F9).
-		_InterlockedCompareExchange16((volatile short *)fn, (short)0xF9EB, (short)0xFF8B);
-		VirtualProtect(fn - 5, 7, oldProt, &oldProt);
-		FlushInstructionCache(GetCurrentProcess(), fn - 5, 7);
-		return true;
+		memcpy(&newQ, jmp5, 5);
+		const long long prevQ = _InterlockedCompareExchange64((volatile long long *)fn, newQ, curQ);
+		VirtualProtect(fn, 8, oldProt, &oldProt);
+		FlushInstructionCache(GetCurrentProcess(), fn, 8);
+		return prevQ == curQ;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
 	}
-
-	// Fallback if no -5 padding (e.g. non-standard OS build): 10-byte trampoline + atomic 8-byte JMP.
-	BYTE *tramp = (BYTE *)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-	if (!tramp) return false;
-	memcpy(tramp, fn, 5);
-	tramp[5] = 0xE9;
-	int32_t back = Rel32(tramp + 5, fn + 5);
-	memcpy(tramp + 6, &back, 4);
-	FlushInstructionCache(GetCurrentProcess(), tramp, 10);
-	oGetFileAttributesA = (GetFileAttributesA_t)tramp;
-
-	DWORD oldProt = 0;
-	if (!VirtualProtect(fn, 8, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
-	long long curQ = 0, newQ = 0;
-	memcpy(&curQ, fn, 8);
-	newQ = curQ;
-	BYTE jmp5[5];
-	jmp5[0] = 0xE9;
-	int32_t rel = Rel32(fn, (const void *)hkGetFileAttributesA);
-	memcpy(jmp5 + 1, &rel, 4);
-	memcpy(&newQ, jmp5, 5);
-	_InterlockedCompareExchange64((volatile long long *)fn, newQ, curQ);
-	VirtualProtect(fn, 8, oldProt, &oldProt);
-	FlushInstructionCache(GetCurrentProcess(), fn, 8);
-	return true;
 }
 
 static void Load(const Ini &ini)
@@ -210,6 +219,7 @@ static void Load(const Ini &ini)
 
 static void Start()
 {
+	g_startTick = GetTickCount();
 	BYTE *fn = nullptr;
 	if (HMODULE kb = GetModuleHandleA("kernelbase.dll"))
 		fn = (BYTE *)GetProcAddress(kb, "GetFileAttributesA");

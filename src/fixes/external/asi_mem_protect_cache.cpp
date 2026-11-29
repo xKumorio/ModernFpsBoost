@@ -16,6 +16,19 @@ struct AsiPageSlot {
 };
 static AsiPageSlot g_pages[256];
 static unsigned g_calls, g_skipped;
+static DWORD g_attachTick = 0;
+static DWORD g_sampFirstPage = 0, g_sampLastPage = 0;
+static constexpr DWORD kStartupGraceMs = 10000;
+
+static bool IsCacheablePageRange(DWORD first, DWORD last)
+{
+	if (last < first || last - first >= 4) return false;
+	// Only cache GTA:SA image pages (0x00400000..0x00CFFFFF) or samp.dll image pages;
+	// never cache arbitrary DLLs, stack, or heap allocations that other plugins may re-protect.
+	if (first >= 0x400u && last <= 0xCFFu) return true;
+	if (g_sampLastPage && first >= g_sampFirstPage && last <= g_sampLastPage) return true;
+	return false;
+}
 
 static bool IsCachedRwx(DWORD first, DWORD last, DWORD now)
 {
@@ -36,22 +49,27 @@ static void MarkCachedRwx(DWORD first, DWORD last, DWORD now)
 
 static BOOL WINAPI hkVirtualProtect(LPVOID addr, SIZE_T size, DWORD newProt, PDWORD oldProt)
 {
+	auto orig = oVirtualProtect ? oVirtualProtect : VirtualProtect;
 	if (GetCurrentThreadId() != g_mainThread || !size || !oldProt)
-		return oVirtualProtect(addr, size, newProt, oldProt);
+		return orig(addr, size, newProt, oldProt);
+
+	const DWORD now = GetTickCount();
+	if ((now - g_attachTick) < kStartupGraceMs)
+		return orig(addr, size, newProt, oldProt);
+
 	g_calls++;
 
 	const DWORD first = (DWORD)addr >> 12;
 	const DWORD last  = ((DWORD)addr + size - 1) >> 12;
-	const DWORD now   = GetTickCount();
 
-	if (newProt == PAGE_EXECUTE_READWRITE) {
+	if (newProt == PAGE_EXECUTE_READWRITE && IsCacheablePageRange(first, last)) {
 		if (IsCachedRwx(first, last, now)) {
 			*oldProt = PAGE_EXECUTE_READWRITE;
 			g_skipped++;
 			return TRUE;
 		}
 		DWORD realOld = 0;
-		BOOL ok = oVirtualProtect(addr, size, PAGE_EXECUTE_READWRITE, &realOld);
+		BOOL ok = orig(addr, size, PAGE_EXECUTE_READWRITE, &realOld);
 		if (ok) {
 			MarkCachedRwx(first, last, now);
 			*oldProt = PAGE_EXECUTE_READWRITE;
@@ -61,16 +79,23 @@ static BOOL WINAPI hkVirtualProtect(LPVOID addr, SIZE_T size, DWORD newProt, PDW
 		return ok;
 	}
 
-	if (last - first < 4) {
+	if (last >= first && last - first < 4) {
 		for (DWORD p = first; p <= last; p++)
 			if (g_pages[p & 255].page == p) g_pages[p & 255].page = 0;
 	}
-	return oVirtualProtect(addr, size, newProt, oldProt);
+	return orig(addr, size, newProt, oldProt);
 }
 
-static bool Apply(BYTE *)
+static bool Apply(BYTE *samp)
 {
 	oVirtualProtect = VirtualProtect;
+	g_attachTick = GetTickCount();
+	if (samp) {
+		if (BYTE *end = ModuleEnd((HMODULE)samp); end > samp) {
+			g_sampFirstPage = (DWORD)samp >> 12;
+			g_sampLastPage  = ((DWORD)end - 1) >> 12;
+		}
+	}
 	const char *mods[] = {
 		"resamp++.asi",
 		"FramerateVigilante.SA.asi",

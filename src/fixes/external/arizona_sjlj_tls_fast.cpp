@@ -156,17 +156,24 @@ static const HookTable kHooks[kMaxMods] = {
 	{ hkRegister<3>, hkUnregister<3>, hkGetSpecific<3>, hkSetSpecific<3> },
 };
 
-static BYTE *AllocTrampoline(const BYTE *src, size_t stolenLen)
+static BYTE *AllocRawStub(size_t bytes)
 {
 	if (!g_trampPage) {
 		g_trampPage = (BYTE *)VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
 		if (!g_trampPage) return nullptr;
 		g_trampOff = 0;
 	}
-	const size_t need = (stolenLen + 5 + 15) & ~size_t(15);
+	const size_t need = (bytes + 15) & ~size_t(15);
 	if (g_trampOff + need > 4096) return nullptr;
 	BYTE *stub = g_trampPage + g_trampOff;
 	g_trampOff += need;
+	return stub;
+}
+
+static BYTE *AllocTrampoline(const BYTE *src, size_t stolenLen)
+{
+	BYTE *stub = AllocRawStub(stolenLen + 5);
+	if (!stub) return nullptr;
 	memcpy(stub, src, stolenLen);
 	stub[stolenLen] = 0xE9;
 	int32_t rel = Rel32(stub + stolenLen, src + stolenLen);
@@ -180,28 +187,32 @@ static bool WriteJmp(BYTE *site, const void *dest, size_t stolenLen)
 	if (!site || !dest || stolenLen < 5 || stolenLen > 16) return false;
 	if (!IsReadableRange(site, 8)) return false;
 
-	BYTE patch[16];
-	memcpy(patch, site, stolenLen > 8 ? stolenLen : 8);
+	BYTE patch[8];
+	memcpy(patch, site, 8);
 	patch[0] = 0xE9;
 	int32_t rel = Rel32(site, dest);
 	memcpy(patch + 1, &rel, 4);
-	for (size_t i = 5; i < stolenLen; i++) patch[i] = 0x90;
+	const size_t padEnd = stolenLen < 8 ? stolenLen : 8;
+	for (size_t i = 5; i < padEnd; i++) patch[i] = 0x90;
 
-	DWORD oldProt = 0;
-	if (!VirtualProtect(site, stolenLen > 8 ? stolenLen : 8, PAGE_EXECUTE_READWRITE, &oldProt))
+	__try {
+		DWORD oldProt = 0;
+		if (!VirtualProtect(site, 8, PAGE_EXECUTE_READWRITE, &oldProt))
+			return false;
+
+		// Single atomic 8-byte LOCK CMPXCHG8B publishes the 5-byte JMP without tearing across cores
+		// and never touches bytes past offset 7 (any tail byte of an overwritten prologue is unreachable).
+		long long curQ = 0, newQ = 0;
+		memcpy(&curQ, site, 8);
+		memcpy(&newQ, patch, 8);
+		const long long prevQ = _InterlockedCompareExchange64((volatile long long *)site, newQ, curQ);
+
+		VirtualProtect(site, 8, oldProt, &oldProt);
+		FlushInstructionCache(GetCurrentProcess(), site, 8);
+		return prevQ == curQ;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
 		return false;
-
-	// Write bytes 0..7 atomically via LOCK CMPXCHG8B so another core never observes a torn JMP target.
-	long long curQ = 0, newQ = 0;
-	memcpy(&curQ, site, 8);
-	memcpy(&newQ, patch, 8);
-	_InterlockedCompareExchange64((volatile long long *)site, newQ, curQ);
-	if (stolenLen > 8)
-		memcpy(site + 8, patch + 8, stolenLen - 8);
-
-	VirtualProtect(site, stolenLen > 8 ? stolenLen : 8, oldProt, &oldProt);
-	FlushInstructionCache(GetCurrentProcess(), site, stolenLen > 8 ? stolenLen : 8);
-	return true;
+	}
 }
 
 struct SjLjTargets {
@@ -321,42 +332,50 @@ static bool MatchAt(HMODULE mod, const BYTE *p, size_t avail, SjLjTargets &out)
 
 static bool ScanModule(HMODULE mod, SjLjTargets &out)
 {
-	BYTE *base = (BYTE *)mod;
-	BYTE *end  = ModuleEnd(mod);
-	if (!base || !end || end <= base) return false;
+	__try {
+		BYTE *base = (BYTE *)mod;
+		BYTE *end  = ModuleEnd(mod);
+		if (!base || !end || end <= base) return false;
 
-	BYTE *cur = base;
-	while (cur < end) {
-		MEMORY_BASIC_INFORMATION mbi = {};
-		if (!VirtualQuery(cur, &mbi, sizeof(mbi))) break;
-		BYTE *regEnd = (BYTE *)mbi.BaseAddress + mbi.RegionSize;
-		if (regEnd <= cur) break;
-		if (regEnd > end) regEnd = end;
+		BYTE *cur = base;
+		while (cur < end) {
+			MEMORY_BASIC_INFORMATION mbi = {};
+			if (!VirtualQuery(cur, &mbi, sizeof(mbi))) break;
+			BYTE *regEnd = (BYTE *)mbi.BaseAddress + mbi.RegionSize;
+			if (regEnd <= cur) break;
+			if (regEnd > end) regEnd = end;
 
-		if (mbi.State == MEM_COMMIT && IsExecutableReadableProtect(mbi.Protect)) {
-			const size_t sz = (size_t)(regEnd - cur);
-			if (sz >= 0xE0) {
-				const size_t limit = sz - 0xE0;
-				for (size_t i = 0; i <= limit; i++) {
-					if (cur[i] != 0x53) continue;
-					if (MatchAt(mod, cur + i, sz - i, out))
-						return true;
+			if (mbi.State == MEM_COMMIT && IsExecutableReadableProtect(mbi.Protect)) {
+				const size_t sz = (size_t)(regEnd - cur);
+				if (sz >= 0xE0) {
+					const size_t limit = sz - 0xE0;
+					for (size_t i = 0; i <= limit; i++) {
+						if (cur[i] != 0x53) continue;
+						if (MatchAt(mod, cur + i, sz - i, out))
+							return true;
+					}
 				}
 			}
+			cur = regEnd;
 		}
-		cur = regEnd;
+		return false;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
 	}
-	return false;
 }
 
-static bool WriteInlineFastPath(BYTE *fnReg, BYTE *fnUnreg, DWORD slot, const void *coldRegFn)
+static bool InstallAtomicFastStubs(BYTE *fnReg, BYTE *fnUnreg, DWORD slot, const void *coldRegFn)
 {
 	// Only safe when slot < 64 (direct TEB.TlsSlots[slot] at fs:[0xE10 + slot*4]) and *pUseFcKey == 1.
-	// Emits Capstone-verified lock-free 36-byte Register + 23-byte Unregister directly inside the
-	// 144-byte / 128-byte libgcc functions: zero cross-module jumps, zero global memory loads,
-	// zero branches in Unregister, and 1 cold predicted-not-taken JZ for first-touch thread migration.
+	// Emits the lock-free 36-byte Register + 23-byte Unregister stubs into our private executable page
+	// FIRST, flushes icache, then publishes each entry point with a single atomic 8-byte LOCK CMPXCHG8B
+	// JMP — never overwriting 36 live code bytes inside vorbisFile.dll/crashlog.dll while other threads run.
 	if (slot >= 64u) return false;
 	const uint32_t tebOff = 0xE10u + slot * 4u;
+
+	BYTE *regStub   = AllocRawStub(36);
+	BYTE *unregStub = AllocRawStub(23);
+	if (!regStub || !unregStub) return false;
 
 	BYTE regCode[36];
 	// 8B 54 24 04           mov edx, [esp+4]
@@ -373,7 +392,7 @@ static bool WriteInlineFastPath(BYTE *fnReg, BYTE *fnUnreg, DWORD slot, const vo
 	regCode[4] = 0x64; regCode[5] = 0xA1; memcpy(regCode + 6, &tebOff, 4);
 	regCode[10] = 0x85; regCode[11] = 0xC0;
 	regCode[12] = 0x0F; regCode[13] = 0x84;
-	int32_t relCold = (int32_t)((DWORD)coldRegFn - (DWORD)(fnReg + 12 + 6));
+	int32_t relCold = (int32_t)((DWORD)coldRegFn - (DWORD)(regStub + 12 + 6));
 	memcpy(regCode + 14, &relCold, 4);
 	regCode[18] = 0x31; regCode[19] = 0xC9;
 	regCode[20] = 0x83; regCode[21] = 0xF8; regCode[22] = 0x01;
@@ -398,11 +417,16 @@ static bool WriteInlineFastPath(BYTE *fnReg, BYTE *fnUnreg, DWORD slot, const vo
 	unregCode[16] = 0x64; unregCode[17] = 0xA3; memcpy(unregCode + 18, &tebOff, 4);
 	unregCode[22] = 0xC3;
 
-	return PatchBytes((DWORD)fnReg, nullptr, regCode, sizeof(regCode)) &&
-	       PatchBytes((DWORD)fnUnreg, nullptr, unregCode, sizeof(unregCode));
+	memcpy(regStub, regCode, sizeof(regCode));
+	memcpy(unregStub, unregCode, sizeof(unregCode));
+	FlushInstructionCache(GetCurrentProcess(), regStub, sizeof(regCode));
+	FlushInstructionCache(GetCurrentProcess(), unregStub, sizeof(unregCode));
+
+	return WriteJmp(fnReg, regStub, 9) &&
+	       WriteJmp(fnUnreg, unregStub, 8);
 }
 
-static bool HookModuleSlot(int idx, bool allowInline)
+static bool HookModuleSlot(int idx)
 {
 	SjLjMod &m = g_mods[idx];
 	if (!m.name || m.done) return false;
@@ -444,15 +468,14 @@ static bool HookModuleSlot(int idx, bool allowInline)
 	m.origUnreg = (Unregister_t)trUnreg;
 
 	// Hook pthread_getspecific/setspecific first so exception unwinding sees the same TEB slot immediately,
-	// then install either the zero-jump in-place TEB TLS fast path (at DllMain when *pUseFcKey == 1 && slot < 64)
-	// or the atomic 8-byte C++ trampoline hook.
+	// then publish either the atomic TEB TLS fast-stub (when *pUseFcKey == 1 && slot < 64) or the C++ hook.
 	bool ok = WriteJmp(t.fnGet, (const void *)kHooks[idx].get, 7) &&
 	          WriteJmp(t.fnSet, (const void *)kHooks[idx].set, 7);
-	bool inlined = false;
+	bool fastStub = false;
 	if (ok) {
-		if (allowInline && *t.pUseFcKey == 1 && slot < 64u) {
-			inlined = WriteInlineFastPath(t.fnReg, t.fnUnreg, slot, (const void *)kHooks[idx].reg);
-			ok = inlined;
+		if (*t.pUseFcKey == 1 && slot < 64u) {
+			fastStub = InstallAtomicFastStubs(t.fnReg, t.fnUnreg, slot, (const void *)kHooks[idx].reg);
+			ok = fastStub;
 		} else {
 			ok = WriteJmp(t.fnReg, (const void *)kHooks[idx].reg, 9) &&
 			     WriteJmp(t.fnUnreg, (const void *)kHooks[idx].unreg, 8);
@@ -465,22 +488,22 @@ static bool HookModuleSlot(int idx, bool allowInline)
 
 	g_hookedCount++;
 	g_fixArizonaSjljTlsFast.active = true;
-	Log("ArizonaSjljTlsFast: %s hooked (reg=+%05lX unreg=+%05lX get=+%05lX set=+%05lX tlsSlot=%lu inline=%d)",
+	Log("ArizonaSjljTlsFast: %s hooked (reg=+%05lX unreg=+%05lX get=+%05lX set=+%05lX tlsSlot=%lu fastStub=%d)",
 	    m.name,
 	    (DWORD)(t.fnReg - (BYTE *)mod),
 	    (DWORD)(t.fnUnreg - (BYTE *)mod),
 	    (DWORD)(t.fnGet - (BYTE *)mod),
 	    (DWORD)(t.fnSet - (BYTE *)mod),
 	    slot,
-	    inlined ? 1 : 0);
+	    fastStub ? 1 : 0);
 	return true;
 }
 
-static void TryHookLoaded(bool allowInline)
+static void TryHookLoaded()
 {
 	bool allDone = true;
 	for (int i = 0; i < kMaxMods && g_mods[i].name; i++) {
-		if (!g_mods[i].done) HookModuleSlot(i, allowInline);
+		if (!g_mods[i].done) HookModuleSlot(i);
 		if (!g_mods[i].done) allDone = false;
 	}
 	if (allDone) g_tickDone = true;
@@ -488,7 +511,7 @@ static void TryHookLoaded(bool allowInline)
 
 static void Start()
 {
-	TryHookLoaded(true);
+	TryHookLoaded();
 }
 
 } // namespace
@@ -496,7 +519,7 @@ static void Start()
 void ArizonaSjljTlsFastTick()
 {
 	if (g_tickDone || !g_fixArizonaSjljTlsFast.enabled) return;
-	TryHookLoaded(false);
+	TryHookLoaded();
 	if (++g_tickTries >= 20) g_tickDone = true;
 }
 

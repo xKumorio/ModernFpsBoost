@@ -13,15 +13,20 @@
 struct UnprotSlot { DWORD page, time; };
 static UnprotSlot g_unprot[256];
 static unsigned g_unprotCalls, g_unprotSkipped;
+static DWORD g_attachTick = 0;
+static constexpr DWORD kStartupGraceMs = 10000;
 
 static BOOL __cdecl hkUnFuck(void *addr, SIZE_T size)
 {
 	DWORD old;
 	if (GetCurrentThreadId() != g_mainThread || !size)
 		return VirtualProtect(addr, size, PAGE_EXECUTE_READWRITE, &old);
+	const DWORD now = GetTickCount();
+	if ((now - g_attachTick) < kStartupGraceMs)
+		return VirtualProtect(addr, size, PAGE_EXECUTE_READWRITE, &old);
 	g_unprotCalls++;
-	DWORD first = (DWORD)addr >> 12, last = ((DWORD)addr + size - 1) >> 12, now = GetTickCount();
-	bool fresh = last - first < 4;
+	DWORD first = (DWORD)addr >> 12, last = ((DWORD)addr + size - 1) >> 12;
+	bool fresh = last >= first && last - first < 4;
 	for (DWORD p = first; p <= last && fresh; p++) {
 		UnprotSlot &s = g_unprot[p & 255];
 		fresh = s.page == p && now - s.time < 1000;
@@ -31,13 +36,14 @@ static BOOL __cdecl hkUnFuck(void *addr, SIZE_T size)
 		return TRUE;
 	}
 	BOOL ok = VirtualProtect(addr, size, PAGE_EXECUTE_READWRITE, &old);
-	if (ok)
+	if (ok && last >= first && last - first < 4)
 		for (DWORD p = first; p <= last; p++) g_unprot[p & 255] = { p, now };
 	return ok;
 }
 
 static bool Apply(BYTE *samp)
 {
+	g_attachTick = GetTickCount();
 	const int n = kSampUnfuckSitesMax;
 	BYTE *addrs[n];
 	const void *data[n];

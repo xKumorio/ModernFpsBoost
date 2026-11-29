@@ -17,6 +17,17 @@ struct PageSlot {
 };
 static PageSlot g_pages[256];
 static unsigned g_vpCalls, g_vpSkipped, g_vqCalls, g_vqSkipped;
+static DWORD g_attachTick = 0;
+static DWORD g_sampFirstPage = 0, g_sampLastPage = 0;
+static constexpr DWORD kStartupGraceMs = 10000;
+
+static bool IsCacheablePageRange(DWORD first, DWORD last)
+{
+	if (last < first || last - first >= 4) return false;
+	if (first >= 0x400u && last <= 0xCFFu) return true;
+	if (g_sampLastPage && first >= g_sampFirstPage && last <= g_sampLastPage) return true;
+	return false;
+}
 
 static bool IsCachedRwx(DWORD first, DWORD last, DWORD now)
 {
@@ -37,22 +48,27 @@ static void MarkCachedRwx(DWORD first, DWORD last, DWORD now)
 
 static BOOL WINAPI hkVirtualProtect(LPVOID addr, SIZE_T size, DWORD newProt, PDWORD oldProt)
 {
+	auto orig = oVirtualProtect ? oVirtualProtect : VirtualProtect;
 	if (GetCurrentThreadId() != g_mainThread || !size || !oldProt)
-		return oVirtualProtect(addr, size, newProt, oldProt);
+		return orig(addr, size, newProt, oldProt);
+
+	const DWORD now = GetTickCount();
+	if ((now - g_attachTick) < kStartupGraceMs)
+		return orig(addr, size, newProt, oldProt);
+
 	g_vpCalls++;
 
 	const DWORD first = (DWORD)addr >> 12;
 	const DWORD last  = ((DWORD)addr + size - 1) >> 12;
-	const DWORD now   = GetTickCount();
 
-	if (newProt == PAGE_EXECUTE_READWRITE) {
+	if (newProt == PAGE_EXECUTE_READWRITE && IsCacheablePageRange(first, last)) {
 		if (IsCachedRwx(first, last, now)) {
 			*oldProt = PAGE_EXECUTE_READWRITE;
 			g_vpSkipped++;
 			return TRUE;
 		}
 		DWORD realOld = 0;
-		BOOL ok = oVirtualProtect(addr, size, PAGE_EXECUTE_READWRITE, &realOld);
+		BOOL ok = orig(addr, size, PAGE_EXECUTE_READWRITE, &realOld);
 		if (ok) {
 			MarkCachedRwx(first, last, now);
 			// Tell MoonLoader the page was already RWX so its immediate post-write restore
@@ -66,22 +82,27 @@ static BOOL WINAPI hkVirtualProtect(LPVOID addr, SIZE_T size, DWORD newProt, PDW
 
 	// Non-RWX protection change: if MoonLoader is restoring a non-cached protection, pass through
 	// and invalidate the cache for those pages.
-	if (last - first < 4) {
+	if (last >= first && last - first < 4) {
 		for (DWORD p = first; p <= last; p++)
 			if (g_pages[p & 255].page == p) g_pages[p & 255].page = 0;
 	}
-	return oVirtualProtect(addr, size, newProt, oldProt);
+	return orig(addr, size, newProt, oldProt);
 }
 
 static SIZE_T WINAPI hkVirtualQuery(LPCVOID addr, PMEMORY_BASIC_INFORMATION mbi, SIZE_T len)
 {
+	auto orig = oVirtualQuery ? oVirtualQuery : VirtualQuery;
 	if (GetCurrentThreadId() != g_mainThread || !mbi || len < sizeof(MEMORY_BASIC_INFORMATION))
-		return oVirtualQuery(addr, mbi, len);
+		return orig(addr, mbi, len);
+
+	const DWORD now = GetTickCount();
+	if ((now - g_attachTick) < kStartupGraceMs)
+		return orig(addr, mbi, len);
+
 	g_vqCalls++;
 
 	const DWORD page = (DWORD)addr >> 12;
-	const DWORD now = GetTickCount();
-	if (IsCachedRwx(page, page, now)) {
+	if (IsCacheablePageRange(page, page) && IsCachedRwx(page, page, now)) {
 		mbi->BaseAddress = (PVOID)(page << 12);
 		mbi->AllocationBase = mbi->BaseAddress;
 		mbi->AllocationProtect = PAGE_EXECUTE_READWRITE;
@@ -92,13 +113,22 @@ static SIZE_T WINAPI hkVirtualQuery(LPCVOID addr, PMEMORY_BASIC_INFORMATION mbi,
 		g_vqSkipped++;
 		return sizeof(MEMORY_BASIC_INFORMATION);
 	}
-	return oVirtualQuery(addr, mbi, len);
+	return orig(addr, mbi, len);
 }
 
-static bool Apply(BYTE *)
+static bool Apply(BYTE *samp)
 {
 	HMODULE ml = GetModuleHandleA("MoonLoader.asi");
 	if (!ml) return true;
+	oVirtualProtect = VirtualProtect;
+	oVirtualQuery   = VirtualQuery;
+	g_attachTick    = GetTickCount();
+	if (samp) {
+		if (BYTE *end = ModuleEnd((HMODULE)samp); end > samp) {
+			g_sampFirstPage = (DWORD)samp >> 12;
+			g_sampLastPage  = ((DWORD)end - 1) >> 12;
+		}
+	}
 	bool okVp = PatchIat(ml, "kernel32.dll", "VirtualProtect", (void *)hkVirtualProtect, (void **)&oVirtualProtect);
 	bool okVq = PatchIat(ml, "kernel32.dll", "VirtualQuery", (void *)hkVirtualQuery, (void **)&oVirtualQuery);
 	g_fixLuaMemProtectCache.active = okVp || okVq;

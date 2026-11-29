@@ -50,13 +50,23 @@ bool SafeReadBytes(const void *src, void *dst, size_t size)
 bool PatchBytes(DWORD addr, const void *expect, const void *data, size_t n)
 {
 	if (!addr || !data || !n) return false;
-	if (expect && (!IsReadableRange((void *)addr, n) || memcmp((void *)addr, expect, n))) return false;
-	DWORD old;
-	if (!VirtualProtect((void *)addr, n, PAGE_EXECUTE_READWRITE, &old)) return false;
-	memcpy((void *)addr, data, n);
-	VirtualProtect((void *)addr, n, old, &old);
-	FlushInstructionCache(GetCurrentProcess(), (void *)addr, n);
-	return true;
+	__try {
+		if (expect && (!IsReadableRange((void *)addr, n) || memcmp((void *)addr, expect, n))) return false;
+		DWORD old = 0;
+		if (!VirtualProtect((void *)addr, n, PAGE_EXECUTE_READWRITE, &old)) return false;
+		if (n == 4 && (addr & 3u) == 0) {
+			LONG val = 0;
+			memcpy(&val, data, 4);
+			InterlockedExchange((volatile LONG *)addr, val);
+		} else {
+			memcpy((void *)addr, data, n);
+		}
+		VirtualProtect((void *)addr, n, old, &old);
+		FlushInstructionCache(GetCurrentProcess(), (void *)addr, n);
+		return true;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
+	}
 }
 
 bool PatchMainThread(BYTE *const *addrs, const void *const *data, const size_t *sizes, int count)
@@ -101,30 +111,35 @@ bool RedirectCall(BYTE *site, const void *dest)
 
 bool PatchIat(HMODULE mod, const char *dll, const char *fn, void *hook, void **orig)
 {
-	if (!mod || !dll || !fn || !IsReadableRange(mod, sizeof(IMAGE_DOS_HEADER))) return false;
-	auto dos = (IMAGE_DOS_HEADER *)mod;
-	if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-	BYTE *ntPtr = (BYTE *)mod + dos->e_lfanew;
-	if (!IsReadableRange(ntPtr, sizeof(IMAGE_NT_HEADERS))) return false;
-	auto nt = (IMAGE_NT_HEADERS *)ntPtr;
-	if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-	auto &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-	if (!dir.VirtualAddress) return false;
-	for (auto imp = (IMAGE_IMPORT_DESCRIPTOR *)((BYTE *)mod + dir.VirtualAddress);
-	     IsReadableRange(imp, sizeof(IMAGE_IMPORT_DESCRIPTOR)) && imp->Name; imp++) {
-		const char *modName = (const char *)((BYTE *)mod + imp->Name);
-		if (!IsReadableRange(modName, 1) || _stricmp(modName, dll)) continue;
-		auto names = (IMAGE_THUNK_DATA *)((BYTE *)mod + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
-		auto addrs = (IMAGE_THUNK_DATA *)((BYTE *)mod + imp->FirstThunk);
-		for (; IsReadableRange(names, sizeof(IMAGE_THUNK_DATA)) && IsReadableRange(addrs, sizeof(IMAGE_THUNK_DATA)) && names->u1.AddressOfData; names++, addrs++) {
-			if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
-			auto ibn = (IMAGE_IMPORT_BY_NAME *)((BYTE *)mod + names->u1.AddressOfData);
-			if (!IsReadableRange(ibn, sizeof(IMAGE_IMPORT_BY_NAME)) || strcmp((char *)ibn->Name, fn)) continue;
-			if (orig) *orig = (void *)addrs->u1.Function;
-			return PatchBytes((DWORD)&addrs->u1.Function, nullptr, &hook, 4);
+	if (!mod || !dll || !fn || !hook) return false;
+	__try {
+		if (!IsReadableRange(mod, sizeof(IMAGE_DOS_HEADER))) return false;
+		auto dos = (IMAGE_DOS_HEADER *)mod;
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+		BYTE *ntPtr = (BYTE *)mod + dos->e_lfanew;
+		if (!IsReadableRange(ntPtr, sizeof(IMAGE_NT_HEADERS))) return false;
+		auto nt = (IMAGE_NT_HEADERS *)ntPtr;
+		if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+		auto &dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+		if (!dir.VirtualAddress) return false;
+		for (auto imp = (IMAGE_IMPORT_DESCRIPTOR *)((BYTE *)mod + dir.VirtualAddress);
+		     IsReadableRange(imp, sizeof(IMAGE_IMPORT_DESCRIPTOR)) && imp->Name; imp++) {
+			const char *modName = (const char *)((BYTE *)mod + imp->Name);
+			if (!IsReadableRange(modName, 1) || _stricmp(modName, dll)) continue;
+			auto names = (IMAGE_THUNK_DATA *)((BYTE *)mod + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+			auto addrs = (IMAGE_THUNK_DATA *)((BYTE *)mod + imp->FirstThunk);
+			for (; IsReadableRange(names, sizeof(IMAGE_THUNK_DATA)) && IsReadableRange(addrs, sizeof(IMAGE_THUNK_DATA)) && names->u1.AddressOfData; names++, addrs++) {
+				if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+				auto ibn = (IMAGE_IMPORT_BY_NAME *)((BYTE *)mod + names->u1.AddressOfData);
+				if (!IsReadableRange(ibn, sizeof(IMAGE_IMPORT_BY_NAME)) || strcmp((char *)ibn->Name, fn)) continue;
+				if (orig) *orig = (void *)addrs->u1.Function;
+				return PatchBytes((DWORD)&addrs->u1.Function, nullptr, &hook, 4);
+			}
 		}
+		return false;
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		return false;
 	}
-	return false;
 }
 
 BYTE *ModuleEnd(HMODULE m)
