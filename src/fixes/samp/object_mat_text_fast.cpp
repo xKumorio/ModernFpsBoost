@@ -11,6 +11,8 @@
 
 #include "../registry.h"
 #include <emmintrin.h>
+#include <intrin.h>
+#include <string.h>
 
 typedef void(__thiscall *ProcessMatText_t)(BYTE *obj);
 static ProcessMatText_t oProcessMatText;
@@ -21,6 +23,18 @@ static DWORD    g_budgetFrame;
 static LONGLONG g_frameTicks;
 static int      g_frameCreated;
 
+static inline uint32_t ReadU32(const BYTE *p)
+{
+	uint32_t v = 0;
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline void WriteU32(BYTE *p, uint32_t v)
+{
+	memcpy(p, &v, sizeof(v));
+}
+
 static void __fastcall hkProcessMaterialText(BYTE *obj, void *)
 {
 	g_calls++;
@@ -28,7 +42,7 @@ static void __fastcall hkProcessMaterialText(BYTE *obj, void *)
 	const __m128i two  = _mm_set1_epi32(2);
 	__m128i hit = zero;
 
-	// Layout in SA-MP 0.3.7-R1 CObject:
+	// Layout in SA-MP 0.3.7 CObject:
 	//   +0x217: m_pMaterialTexture[16]     (16 x 4B = 64B)
 	//   +0x2DB: m_nMaterialType[16]        (16 x 4B = 64B)  (2 == MATERIAL_TEXT)
 	//   +0x31B: m_bMaterialTextCreated[16] (16 x 4B = 64B)  (0 == needs creation)
@@ -42,9 +56,10 @@ static void __fastcall hkProcessMaterialText(BYTE *obj, void *)
 	}
 
 	if (_mm_movemask_epi8(hit)) {
-		// Spread multi-sign material text creation bursts across consecutive frames (1.5 ms budget,
-		// always allowing at least 1 object per frame) so streaming into a mapped district with
-		// 10+ SetObjectMaterialText signs never causes a 15-30 ms frame-time spike.
+		// Spread multi-sign AND multi-slot material text creation bursts across consecutive frames
+		// (1.2 ms per-frame budget, always allowing at least 1 material slot per frame). Even a single
+		// CObject with 6-16 SetObjectMaterialText slots is split across adjacent frames (~1 ms each)
+		// instead of dumping 6-9 ms of TextShaping + 5 MB texture uploads into one frame.
 		const DWORD frame = *(const DWORD *)kFrameCounter;
 		if (frame != g_budgetFrame) {
 			g_budgetFrame = frame;
@@ -55,12 +70,66 @@ static void __fastcall hkProcessMaterialText(BYTE *obj, void *)
 			g_deferred++;
 			return;
 		}
-		LARGE_INTEGER t0 = {}, t1 = {};
-		QueryPerformanceCounter(&t0);
-		oProcessMatText(obj);
-		QueryPerformanceCounter(&t1);
-		g_frameTicks += (t1.QuadPart - t0.QuadPart);
-		g_frameCreated++;
+
+		uint16_t pendingMask = 0;
+		for (int i = 0; i < 16; ++i) {
+			const int off = i * 4;
+			if (ReadU32(obj + 0x217 + off) != 0 &&
+			    ReadU32(obj + 0x2DB + off) == 2u &&
+			    ReadU32(obj + 0x31B + off) == 0) {
+				pendingMask |= (uint16_t)(1u << i);
+			}
+		}
+		if (!pendingMask) {
+			g_skipped++;
+			return;
+		}
+
+		if ((pendingMask & (uint16_t)(pendingMask - 1u)) == 0) {
+			LARGE_INTEGER t0 = {}, t1 = {};
+			QueryPerformanceCounter(&t0);
+			oProcessMatText(obj);
+			QueryPerformanceCounter(&t1);
+			g_frameTicks += (t1.QuadPart - t0.QuadPart);
+			g_frameCreated++;
+			return;
+		}
+
+		// Multi-slot CObject: mask remaining slots to created=1 around each oProcessMatText call
+		// so SA-MP's own routine creates strictly one slot at a time under the frame budget.
+		while (pendingMask) {
+			if (g_frameCreated > 0 && g_budgetTicks > 0 && g_frameTicks >= g_budgetTicks) {
+				g_deferred++;
+				return;
+			}
+			unsigned long curSlot = 0;
+			_BitScanForward(&curSlot, pendingMask);
+			const uint16_t restMask = (uint16_t)(pendingMask & ~(uint16_t)(1u << curSlot));
+
+			uint16_t m = restMask;
+			while (m) {
+				unsigned long j = 0;
+				_BitScanForward(&j, m);
+				m &= (uint16_t)(m - 1u);
+				WriteU32(obj + 0x31B + (int)j * 4, 1u);
+			}
+
+			LARGE_INTEGER t0 = {}, t1 = {};
+			QueryPerformanceCounter(&t0);
+			oProcessMatText(obj);
+			QueryPerformanceCounter(&t1);
+			g_frameTicks += (t1.QuadPart - t0.QuadPart);
+			g_frameCreated++;
+
+			m = restMask;
+			while (m) {
+				unsigned long j = 0;
+				_BitScanForward(&j, m);
+				m &= (uint16_t)(m - 1u);
+				WriteU32(obj + 0x31B + (int)j * 4, 0u);
+			}
+			pendingMask = restMask;
+		}
 		return;
 	}
 	g_skipped++;
@@ -71,7 +140,7 @@ static bool Apply(BYTE *)
 	LARGE_INTEGER f = {};
 	QueryPerformanceFrequency(&f);
 	g_qpcFreq = f.QuadPart ? f.QuadPart : 10000000LL;
-	g_budgetTicks = (g_qpcFreq * 15) / 10000; // 1.5 ms per-frame creation budget
+	g_budgetTicks = (g_qpcFreq * 12) / 10000; // 1.2 ms per-frame creation budget (per-slot granularity)
 
 	BYTE *callSite = SampAt(S_OBJ_MATTEXT_SITE);
 	BYTE *target   = SampAt(S_OBJ_MATTEXT_FN);
@@ -93,7 +162,7 @@ static bool Apply(BYTE *)
 	size_t sizes[] = { 4 };
 	g_fixObjectMatTextFast.active = PatchMainThread(addrs, data, sizes, 1);
 	Log(g_fixObjectMatTextFast.active
-	        ? "ObjectMatTextFast: SSE2 fast-path + 1.5ms/frame burst budget for CObject::CreateMaterialTextTextures (%s)"
+	        ? "ObjectMatTextFast: SSE2 fast-path + 1.2ms/frame per-slot budget for CObject::CreateMaterialTextTextures (%s)"
 	        : "ObjectMatTextFast: patch failed",
 	    SampVersionName());
 	return true;
