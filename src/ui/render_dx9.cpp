@@ -25,6 +25,8 @@ static IDirect3DTexture9 *g_fontTexture;
 static IDirect3DStateBlock9 *g_savedState;
 static IDirect3DStateBlock9 *g_imguiState;
 static std::vector<Vertex> g_vertices;
+static bool g_inDraw;
+static bool g_pendingLost;
 
 static D3DCOLOR ToD3DColor(ImU32 color)
 {
@@ -96,6 +98,11 @@ void RenderShutdown()
 
 void RenderOnLostDevice()
 {
+	if (g_inDraw) {
+		g_pendingLost = true;
+		return;
+	}
+	g_pendingLost = false;
 	if (g_savedState) { g_savedState->Release(); g_savedState = nullptr; }
 	if (g_imguiState) { g_imguiState->Release(); g_imguiState = nullptr; }
 }
@@ -239,6 +246,7 @@ void RenderDrawData(ImDrawData *data)
 	if (!EnsureStateBlocks())
 		return;
 
+	g_inDraw = true;
 	g_savedState->Capture();
 	ApplyImGuiState(data);
 
@@ -282,5 +290,7 @@ void RenderDrawData(ImDrawData *data)
 		}
 	}
 
-	g_savedState->Apply();
+	if (g_savedState) g_savedState->Apply();
+	g_inDraw = false;
+	if (g_pendingLost) RenderOnLostDevice();
 }

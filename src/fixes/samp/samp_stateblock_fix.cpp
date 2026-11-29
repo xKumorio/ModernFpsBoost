@@ -151,6 +151,7 @@ static HRESULT __stdcall hkCreateStateBlock(IDirect3DDevice9 *dev, D3DSTATEBLOCK
 static void TryHotSwap(IDirect3DDevice9 *dev, IDirect3DStateBlock9 **slot, const char *name)
 {
 	if (!dev || !slot || !*slot || IsFastBlock(*slot)) return;
+	if (dev->TestCooperativeLevel() != D3D_OK) return;
 	IDirect3DStateBlock9 *fast = nullptr;
 	if (SUCCEEDED(CreateTargetedUiStateBlock(dev, &fast)) && fast) {
 		IDirect3DStateBlock9 *old = *slot;

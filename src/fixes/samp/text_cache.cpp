@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "../registry.h"
+#include "../../ui/render_dx9.h"
 #include "material_font_cache.h"
 
 typedef unsigned long D3DCOLOR;
@@ -550,6 +551,7 @@ static HRESULT __stdcall hkOnLost(void *font)
 {
 	Purge("device lost");
 	MaterialFontCachePurge();
+	RenderOnLostDevice();
 	return oOnLost(font);
 }
 

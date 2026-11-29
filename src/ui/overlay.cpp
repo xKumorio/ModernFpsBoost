@@ -16,6 +16,7 @@
 #include "../core/patch.h"
 #include "../core/plugin.h"
 #include "../fixes/registry.h"
+#include "../fixes/samp/material_font_cache.h"
 #include "../profilers/profilers.h"
 #include "menu.h"
 #include "render_dx9.h"
@@ -50,12 +51,14 @@ struct HookedVt {
 	Reset_t    origReset;
 	bool       isReal;
 };
-static constexpr int kMaxHookedVts = 16;
+static constexpr int kMaxHookedVts = 32;
 static HookedVt g_vtTable[kMaxHookedVts];
 static int g_vtCount;
 
 static IDirect3DDevice9 *g_outerDevice;
 static void **g_outerVt;
+static HookedVt *g_outerEntry;
+static uint32_t g_resetEpoch;
 static bool g_realHooked, g_singleHook, g_realThrashing;
 static IDirect3DDevice9 *g_realDevice;
 static thread_local int g_presentDepth;
@@ -198,8 +201,23 @@ static LRESULT CALLBACK MsgHook(int code, WPARAM wp, LPARAM lp)
 	return CallNextHookEx(g_msgHook, code, wp, lp);
 }
 
+static void NotifyDeviceLost()
+{
+	RenderOnLostDevice();
+	MaterialFontCachePurge();
+}
+
 static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
+	if (m == WM_ACTIVATEAPP && wp == FALSE) {
+		if (GetCurrentThreadId() == g_mainThread)
+			NotifyDeviceLost();
+		if (g_imgui)
+			ImGui::GetIO().ClearInputKeys();
+	} else if ((m == WM_SIZE && wp == SIZE_MINIMIZED) || m == WM_DISPLAYCHANGE) {
+		if (GetCurrentThreadId() == g_mainThread)
+			NotifyDeviceLost();
+	}
 	if (g_open && !g_sampCursor && m == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
 		SetCursor(nullptr); // ImGui draws the cursor in singleplayer; avoid a duplicate OS cursor
 		return TRUE;
@@ -566,6 +584,7 @@ static void OnFrame(IDirect3DDevice9 *device)
 		g_overlayStage = "frame.cursor";
 		UpdateCursor();
 		InterlockedExchange(&g_hwWanted, 0);
+		RenderOnLostDevice();
 		return;
 	}
 	g_overlayStage = "frame.cursor";
@@ -580,7 +599,11 @@ static void OnFrame(IDirect3DDevice9 *device)
 	const bool visible = (g_openAnim > 0 || g_ui.fpsOverlay);
 	const LONG wantHw = visible ? 1 : 0;
 	if (g_hwWanted != wantHw) InterlockedExchange(&g_hwWanted, wantHw);
-	if (!visible) return;
+	if (!visible) {
+		// Release D3DPOOL_DEFAULT state blocks while idle so normal gameplay holds zero default-pool objects.
+		RenderOnLostDevice();
+		return;
+	}
 	// Lazy-start hardware telemetry thread strictly after startup when the overlay/menu is actually shown
 	// (avoids calling LoadLibraryA("pdh.dll") under/during DllMain ASI loading).
 	if (!g_hwThreadStarted) {
@@ -590,8 +613,14 @@ static void OnFrame(IDirect3DDevice9 *device)
 	}
 	// Wait until the game has rendered a few frames and the device/window are ready;
 	// drawing in Present on frame #1 with fps_overlay=1 can leave a black screen during init.
-	if (g_frames.count < 10 || !IsWindow(g_window) || IsIconic(g_window)) return;
-	if (device->TestCooperativeLevel() != D3D_OK) return;
+	if (g_frames.count < 10 || !IsWindow(g_window) || IsIconic(g_window)) {
+		RenderOnLostDevice();
+		return;
+	}
+	if (device->TestCooperativeLevel() != D3D_OK) {
+		NotifyDeviceLost();
+		return;
+	}
 	if (!InitImGui(device)) return;
 	if (g_ui.language == 1 && !g_cjkLoaded) {
 		g_overlayStage = "imgui.reload_cjk";
@@ -623,14 +652,16 @@ static void OnFrame(IDirect3DDevice9 *device)
 		io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
 		static int s_w, s_h;
 		static DWORD s_rectAt;
+		static uint32_t s_rectEpoch;
 		DWORD now = GetTickCount();
-		if (!s_w || now - s_rectAt >= 1000) {
+		if (!s_w || s_rectEpoch != g_resetEpoch || now - s_rectAt >= 1000) {
 			RECT rc = {};
 			if (g_window && GetClientRect(g_window, &rc)) {
 				s_w = rc.right - rc.left;
 				s_h = rc.bottom - rc.top;
 			}
 			s_rectAt = now;
+			s_rectEpoch = g_resetEpoch;
 		}
 		if (s_w <= 0 || s_h <= 0) {
 			device->EndScene();
@@ -814,12 +845,21 @@ static bool EnsureRealHooks(IDirect3DDevice9 *dev, bool singleHook, bool logRest
 
 static HRESULT __stdcall hkReset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *pp)
 {
-	RenderOnLostDevice();
+	NotifyDeviceLost();
 	void **vt = (dev && IsReadableRange(dev, sizeof(void *))) ? *(void ***)dev : nullptr;
 	HookedVt *entry = vt ? FindVt(vt) : nullptr;
 	Reset_t orig = entry ? entry->origReset : nullptr;
-	if (!orig) return D3D_OK;
+	if (!orig) return D3DERR_INVALIDCALL;
 	HRESULT hr = orig(dev, pp);
+	if (SUCCEEDED(hr)) {
+		++g_resetEpoch;
+	} else {
+		static HRESULT s_lastResetErr;
+		if (hr != s_lastResetErr) {
+			s_lastResetErr = hr;
+			Log("Menu: IDirect3DDevice9::Reset(%p) failed (0x%08lX)", dev, hr);
+		}
+	}
 	if (!g_realThrashing && (dev == g_realDevice || (g_singleHook && dev == g_outerDevice)))
 		EnsureRealHooks(dev, g_singleHook, true);
 	return hr;
@@ -837,12 +877,17 @@ static HRESULT __stdcall hkPresent(IDirect3DDevice9 *dev, const RECT *a, const R
 			g_frameDrawn = true;
 			OnFrameSafe(dev);
 		}
-		return orig ? orig(dev, a, b, w, r) : D3D_OK;
+		HRESULT hr = orig ? orig(dev, a, b, w, r) : D3D_OK;
+		if (hr == D3DERR_DEVICELOST || hr == D3DERR_DEVICENOTRESET)
+			NotifyDeviceLost();
+		return hr;
 	}
 	OnFrameSafe(dev);
 	SpikePresentBegin();
 	HRESULT hr = orig ? orig(dev, a, b, w, r) : D3D_OK;
 	SpikePresentEnd(g_openAnim > 0);
+	if (hr == D3DERR_DEVICELOST || hr == D3DERR_DEVICENOTRESET)
+		NotifyDeviceLost();
 	return hr;
 }
 
@@ -942,6 +987,8 @@ static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, co
 	SpikePresentBegin();
 	HRESULT hr = orig(dev, a, b, w, r);
 	SpikePresentEnd(g_openAnim > 0);
+	if (hr == D3DERR_DEVICELOST || hr == D3DERR_DEVICENOTRESET)
+		NotifyDeviceLost();
 	if (!g_singleHook && !g_realThrashing) {
 		if (!g_realSeen) {
 			IDirect3DDevice9 *curReal = ResolveRealDevice(dev);
@@ -976,17 +1023,18 @@ static void PollDeviceOnMainThread()
 	IDirect3DDevice9 *curOuter = *(IDirect3DDevice9 **)kDevicePtr;
 	if (!curOuter) return;
 
-	// Steady-state fast path: already-validated device & vtable with our Present installed (0 syscalls/frame)
+	// Steady-state fast path: already-validated device & vtable with Present + Reset installed (0 syscalls/frame)
 	if (curOuter == g_outerDevice) {
 		void **curVt = *(void ***)curOuter;
-		if (curVt == g_outerVt && curVt[kVtPresent] == (void *)hkPresentOuter)
+		if (curVt == g_outerVt && curVt[kVtPresent] == (void *)hkPresentOuter &&
+		    (!g_outerEntry || !g_outerEntry->origReset || curVt[kVtReset] != (void *)g_outerEntry->origReset))
 			return;
 	}
 
 	if (!IsReadableRange(curOuter, sizeof(void *))) return;
 
 	// Wait 1s and >=15 frames after the D3D9 device first appears so SA-MP / SAMPFUNCS / ENB / launcher
-	// proxies finish wrapping kDevicePtr before we hook its Present slot.
+	// proxies finish wrapping kDevicePtr before we hook its Present/Reset slots.
 	static DWORD s_devFirstTick = 0;
 	static uint32_t s_devFrames = 0;
 	if (!g_outerDevice) {
@@ -999,21 +1047,22 @@ static void PollDeviceOnMainThread()
 	void **curVt = *(void ***)curOuter;
 	if (!curVt || !IsReadableRange(curVt, (kVtPresent + 1) * sizeof(void *))) return;
 	void *curPresent = curVt[kVtPresent];
+	void *curReset   = curVt[kVtReset];
 	if (!curPresent) return;
-
-	if (curOuter == g_outerDevice && curVt == g_outerVt && curPresent == (void *)hkPresentOuter)
-		return;
 
 	if (curOuter != g_outerDevice || curVt != g_outerVt) {
 		const bool firstHook = (g_outerDevice == nullptr);
 		HookedVt *entry = GetOrAddVt(curVt);
 		if (!entry) return;
-		if (!IsOurPresent(curPresent))
+		if (!entry->origPresent && !IsOurPresent(curPresent))
 			entry->origPresent = (Present_t)curPresent;
 		if (!entry->origPresent) return;
+		if (!entry->origReset && curReset && curReset != (void *)hkReset)
+			entry->origReset = (Reset_t)curReset;
 
 		g_outerDevice = curOuter;
 		g_outerVt = curVt;
+		g_outerEntry = entry;
 		g_realHooked = false;
 		g_singleHook = false;
 		g_realThrashing = false;
@@ -1022,20 +1071,27 @@ static void PollDeviceOnMainThread()
 		g_realDevice = nullptr;
 		g_useOuter = false;
 
-		if (curPresent != (void *)hkPresentOuter) {
+		if (entry->origReset && curReset == (void *)entry->origReset)
+			PatchVtableSlot(&curVt[kVtReset], (void *)hkReset);
+
+		if (curPresent == (void *)entry->origPresent) {
 			if (PatchVtableSlot(&curVt[kVtPresent], (void *)hkPresentOuter)) {
 				if (firstHook)
-					Log("Menu: Present hooked, key 0x%02X opens the menu", g_ui.key);
+					Log("Menu: Present/Reset hooked, key 0x%02X opens the menu", g_ui.key);
 				else
-					Log("Menu: Present re-hooked after device/vtable change (dev %p, vt %p)", curOuter, curVt);
+					Log("Menu: Present/Reset re-hooked after device/vtable change (dev %p, vt %p)", curOuter, curVt);
 			}
 		} else {
-			Log("Menu: Present re-bound on existing hooked vtable (dev %p, vt %p)", curOuter, curVt);
+			Log("Menu: Present/Reset re-bound on existing hooked vtable (dev %p, vt %p)", curOuter, curVt);
 		}
 		return;
 	}
 
 	HookedVt *entry = FindVt(curVt);
+	if (entry && entry->origReset && curReset == (void *)entry->origReset) {
+		if (PatchVtableSlot(&curVt[kVtReset], (void *)hkReset))
+			Log("Menu: Reset hook restored after vtable reset (vt %p)", curVt);
+	}
 	if (entry && entry->origPresent && curPresent == (void *)entry->origPresent) {
 		if (PatchVtableSlot(&curVt[kVtPresent], (void *)hkPresentOuter))
 			Log("Menu: Present hook restored after vtable reset (vt %p)", curVt);
