@@ -72,6 +72,7 @@ static void Apply()
 
 static void Changed()
 {
+	if (!g_fixStreamMemBoost.active) return;
 	ApplyLimit();
 }
 

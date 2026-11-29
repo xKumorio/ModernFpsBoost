@@ -267,12 +267,13 @@ bool Toggle(const char *id, bool *v)
 	const ImVec2 size(36, 20);
 	ImVec2 p = Snap(ImGui::GetCursorScreenPos());
 	ImGui::InvisibleButton(id, size);
+	ImGuiID gid = ImGui::GetItemID();
 	bool changed = false;
 	if (ImGui::IsItemClicked()) {
 		*v = !*v;
+		ImGui::MarkItemEdited(gid);
 		changed = true;
 	}
-	ImGuiID gid = ImGui::GetItemID();
 	float t = EaseOut(Anim(gid, *v ? 1.0f : 0.0f, 14.0f));
 	float hover = Anim(gid + 1, ImGui::IsItemHovered() ? 1.0f : 0.0f, 16.0f);
 
@@ -370,11 +371,11 @@ static bool SliderBehavior(const char *id, float *t, float width)
 {
 	ImVec2 p = Snap(ImGui::GetCursorScreenPos());
 	const float h = 20;
-	ImGui::InvisibleButton(id, ImVec2(width, h));
+	bool pressed = ImGui::InvisibleButton(id, ImVec2(width, h));
 	ImGuiID gid = ImGui::GetItemID();
 	bool active = ImGui::IsItemActive();
 	bool changed = false;
-	if (active) {
+	if (active || pressed) {
 		float nt = ImClamp((ImGui::GetIO().MousePos.x - p.x - 6) / (width - 12), 0.0f, 1.0f);
 		if (nt != *t) *t = nt, changed = true;
 	}
@@ -406,25 +407,27 @@ static bool SliderRow(const char *id, float *t, const char *value, float w)
 
 bool SliderInt(const char *id, int *v, int min, int max, const char *fmt, float width)
 {
-	float t = max > min ? float(*v - min) / (max - min) : 0;
+	float t = max > min ? ImClamp(float(*v - min) / (max - min), 0.0f, 1.0f) : 0;
 	char value[32];
 	sprintf_s(value, fmt, *v);
 	if (!SliderRow(id, &t, value, width)) return false;
 	int nv = min + (int)(t * (max - min) + 0.5f);
 	if (nv == *v) return false;
 	*v = nv;
+	ImGui::MarkItemEdited(ImGui::GetItemID());
 	return true;
 }
 
 bool SliderFloat(const char *id, float *v, float min, float max, const char *fmt, float width)
 {
-	float t = max > min ? (*v - min) / (max - min) : 0;
+	float t = max > min ? ImClamp((*v - min) / (max - min), 0.0f, 1.0f) : 0;
 	char value[32];
 	sprintf_s(value, fmt, *v);
 	if (!SliderRow(id, &t, value, width)) return false;
 	float nv = floorf(min + t * (max - min) + 0.5f);
 	if (nv == *v) return false;
 	*v = nv;
+	ImGui::MarkItemEdited(ImGui::GetItemID());
 	return true;
 }
 

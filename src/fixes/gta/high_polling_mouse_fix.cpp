@@ -57,12 +57,17 @@ static const ULONG kLdrDllLoaded = 1;
 constexpr int      kMaxSlots = 8;
 constexpr int      kMouseButtons = 5;
 constexpr UINT_PTR kMaintTimerId = 1;
-constexpr UINT     kMaintTimerMs = 1000;
+constexpr UINT     kMaintTimerMs = 100;
 constexpr UINT     kMsgSyncTarget = WM_APP + 1;
-constexpr LONGLONG kCursorPostUs = 4000; // 250 Hz max legacy WM_MOUSEMOVE synthesis when cursor is visible
-constexpr LONGLONG kFgCheckUs    = 32000;
+constexpr LONGLONG kCursorPostUs = 4000; // 250 Hz max legacy WM_MOUSEMOVE synthesis when RIDEV_NOLEGACY is active
+constexpr LONGLONG kFgCheckUs    = 8000;
+constexpr int      kHighPollingHzThreshold = 1400; // >1000 Hz mice (2K/4K/8K Hz)
+constexpr int      kMaxRawDrainPerIter = 64;
 static const DWORD kRsGlobalPsPtr  = 0x00C17054; // RsGlobal.ps -> offset 0 is HWND window (GTA:SA 1.0 US)
+static const DWORD kForegroundApp  = 0x008D621C; // RsGlobal.foregroundApp
 static const DWORD kGtaMenuActive  = 0x00BA67A4; // FrontEndMenuManager.m_bMenuActive
+static const DWORD kPadUpdateMouse = 0x00541DF5; // NOPed (0x90) by SA-MP/SAMPFUNCS/ImGui when cursor UI is active
+static const DWORD kRsMouseSetPos  = 0x006194A0; // patched to RET (0xC3) when cursor UI is active
 static const wchar_t kRawClassName[] = L"ModernFpsBoostRawMouse";
 static const wchar_t kNvOverlayClass[] = L"{F54CC444-0903-46F8-AF1E-105BE5E18F46}";
 
@@ -83,6 +88,8 @@ static HWND   g_rawWnd = nullptr;
 static bool   g_rawReady = false;
 static volatile LONG g_targetHwndAtomic = 0;
 static volatile LONG g_notifyEvAtomic = 0;
+static volatile LONG g_lastPollTick = 0;
+static volatile LONG g_fallbackToReal = 0;
 static LONGLONG g_qpcFreq = 0;
 static volatile LONG g_packetsTotal = 0;
 
@@ -90,8 +97,14 @@ static volatile LONG g_packetsTotal = 0;
 static bool     g_legacySuppressed = false;
 static bool     g_loggedSuppressOn = false;
 static bool     g_loggedRegFail = false;
+static bool     g_loggedSteal = false;
 static bool     g_isForeground = false;
 static LONGLONG g_lastFgQpc = 0;
+static bool     g_highPollingDetected = false;
+static LONGLONG g_rateWinStart = 0;
+static int      g_rateWinPkts = 0;
+static DWORD    g_stealWinStart = 0;
+static int      g_stealCount = 0;
 static bool     g_haveAbs = false;
 static LONG     g_lastAbsX = 0, g_lastAbsY = 0;
 static LONG     g_clientW = 0, g_clientH = 0;
@@ -158,7 +171,7 @@ static void EnsureTargetHwndFallback()
 		SetTargetHwnd(w);
 }
 
-static bool ShouldSuppressLegacy(HWND fg)
+static bool IsTargetForeground(HWND fg)
 {
 	HWND target = GetTargetHwnd();
 	if (!target || !fg || !IsWindow(target)) return false;
@@ -166,12 +179,71 @@ static bool ShouldSuppressLegacy(HWND fg)
 	return fg == (root ? root : target);
 }
 
-static bool HeldByNvidiaOverlay(HWND target)
+// True only when GTA:SA is actively polling DirectInput mouse for 3D camera control and no UI/cursor
+// (ESC pause menu, SA-MP dialog/TextDraw/scoreboard, MoonLoader ImGui/mimgui, SAMPFUNCS, F9 menu) is open.
+static bool IsPure3DGameplay()
 {
-	if (!target || !IsWindow(target) || !GetModuleHandleW(L"nvspcap.dll")) return false;
+	int fgApp = 0;
+	if (!SafeReadBytes((const void *)kForegroundApp, &fgApp, sizeof(fgApp)) || !fgApp)
+		return false;
+
+	BYTE menuActive = 0;
+	if (!SafeReadBytes((const void *)kGtaMenuActive, &menuActive, 1) || menuActive != 0)
+		return false;
+
+	// SA-MP CGame::SetCursorMode, SAMPFUNCS, MoonLoader ImGui/mimgui, and our own F9 menu all patch
+	// 0x541DF5 (NOP) and/or 0x6194A0 (RET) to unlock the cursor even while the OS cursor is hidden.
+	BYTE bUpdate = 0, bMousePos = 0;
+	if (SafeReadBytes((const void *)kPadUpdateMouse, &bUpdate, 1) && bUpdate == 0x90)
+		return false;
+	if (SafeReadBytes((const void *)kRsMouseSetPos, &bMousePos, 1) && bMousePos == 0xC3)
+		return false;
+
+	CURSORINFO ci = {};
+	ci.cbSize = sizeof(ci);
+	if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0)
+		return false;
+
+	DWORD lastPoll = (DWORD)InterlockedCompareExchange(&g_lastPollTick, 0, 0);
+	if (!lastPoll || (GetTickCount() - lastPoll) > 150u)
+		return false;
+
+	return true;
+}
+
+static bool ShouldSuppressLegacy(HWND fg)
+{
+	return g_highPollingDetected && IsTargetForeground(fg) && IsPure3DGameplay();
+}
+
+static bool HeldByVisibleNvidiaOverlay(HWND target)
+{
+	if (!target || !IsWindow(target) || !IsWindowVisible(target) || !GetModuleHandleW(L"nvspcap.dll"))
+		return false;
 	wchar_t cls[64] = {};
 	GetClassNameW(target, cls, 64);
 	return lstrcmpW(cls, kNvOverlayClass) == 0;
+}
+
+static void DescribeHwndOwner(HWND hwnd, wchar_t *clsOut, int clsCap, char *modOut, int modCap)
+{
+	clsOut[0] = 0;
+	modOut[0] = 0;
+	if (hwnd && IsWindow(hwnd)) {
+		GetClassNameW(hwnd, clsOut, clsCap);
+		LONG_PTR wp = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+		HMODULE hm = nullptr;
+		if (wp && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		                             (LPCSTR)wp, &hm) && hm) {
+			char path[MAX_PATH] = {};
+			if (GetModuleFileNameA(hm, path, MAX_PATH)) {
+				const char *base = strrchr(path, '\\');
+				lstrcpynA(modOut, base ? base + 1 : path, modCap);
+			}
+		}
+	}
+	if (!clsOut[0]) lstrcpynW(clsOut, L"?", clsCap);
+	if (!modOut[0]) lstrcpynA(modOut, "unknown", modCap);
 }
 
 static bool RegisterRawMouse(HWND wnd, bool suppressLegacy)
@@ -192,50 +264,100 @@ static bool RegisterRawMouse(HWND wnd, bool suppressLegacy)
 	g_legacySuppressed = suppressLegacy;
 	if (suppressLegacy && !g_loggedSuppressOn) {
 		g_loggedSuppressOn = true;
-		Log("HighPollingMouseFix: RIDEV_NOLEGACY active (target=0x%p)", GetTargetHwnd());
+		Log("HighPollingMouseFix: RIDEV_NOLEGACY active during 3D gameplay (target=0x%p)", GetTargetHwnd());
 	}
 	return true;
 }
 
 static void EnsureRawRegistration(HWND wnd)
 {
+	if (InterlockedCompareExchange(&g_fallbackToReal, 0, 0) != 0)
+		return;
+
 	const bool wantSuppress = ShouldSuppressLegacy(GetForegroundWindow());
 	bool alreadyOk = false;
+	HWND stolenBy = nullptr;
+
 	UINT count = 0;
 	if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) != (UINT)-1 && count > 0 && count <= 32) {
 		RAWINPUTDEVICE devs[32] = {};
-		UINT got = count;
-		if (GetRegisteredRawInputDevices(devs, &got, sizeof(RAWINPUTDEVICE)) != (UINT)-1) {
-			for (UINT i = 0; i < got; ++i) {
+		UINT cap = 32;
+		UINT actual = GetRegisteredRawInputDevices(devs, &cap, sizeof(RAWINPUTDEVICE));
+		if (actual != (UINT)-1) {
+			if (actual > 32) actual = 32;
+			for (UINT i = 0; i < actual; ++i) {
 				if (devs[i].usUsagePage == 0x01 && devs[i].usUsage == 0x02) {
 					if (devs[i].hwndTarget == wnd) {
+						const bool hasSink = (devs[i].dwFlags & RIDEV_INPUTSINK) != 0;
 						const bool hasNoLegacy = (devs[i].dwFlags & RIDEV_NOLEGACY) != 0;
-						if (hasNoLegacy == wantSuppress)
+						if (hasSink && hasNoLegacy == wantSuppress)
 							alreadyOk = true;
-					} else if (HeldByNvidiaOverlay(devs[i].hwndTarget)) {
-						return; // Let NVIDIA App overlay keep mouse while open
+					} else if (HeldByVisibleNvidiaOverlay(devs[i].hwndTarget)) {
+						return; // Let visible NVIDIA App overlay keep mouse while open
+					} else {
+						stolenBy = devs[i].hwndTarget;
 					}
 				}
 			}
 		}
 	}
+
+	if (stolenBy != nullptr) {
+		DWORD now = GetTickCount();
+		if (!g_stealWinStart || (now - g_stealWinStart) > 5000u) {
+			g_stealWinStart = now;
+			g_stealCount = 1;
+		} else {
+			++g_stealCount;
+		}
+		wchar_t cls[64];
+		char mod[64];
+		DescribeHwndOwner(stolenBy, cls, 64, mod, 64);
+		if (!g_loggedSteal) {
+			g_loggedSteal = true;
+			Log("HighPollingMouseFix: Raw Input mouse was taken by %s (hwnd=0x%p class=%ls) - reclaiming", mod, stolenBy, cls);
+		}
+		// If another mod/overlay keeps stealing mouse Raw Input (>=3 times in 5s), stop fighting and
+		// cleanly fall back to real DirectInput8 so the mouse never enters a dead/alive loop.
+		if (g_stealCount >= 3) {
+			g_legacySuppressed = false;
+			InterlockedExchange(&g_fallbackToReal, 1);
+			Log("HighPollingMouseFix: active Raw Input conflict with %s (class=%ls) - yielding cleanly to DirectInput8", mod, cls);
+			return;
+		}
+	}
+
 	if (!alreadyOk)
 		RegisterRawMouse(wnd, wantSuppress);
 	else
 		g_legacySuppressed = wantSuppress;
 }
 
+static void ClearAllSlotButtons()
+{
+	for (int i = 0; i < kMaxSlots; ++i) {
+		if (!g_slots[i].active) continue;
+		InterlockedExchange(&g_slots[i].buttonsDown, 0);
+		InterlockedExchange(&g_slots[i].buttonsLatched, 0);
+	}
+	g_mkFlags = 0;
+}
+
 static bool CheckGameForeground()
 {
 	LONGLONG now = 0;
 	LONGLONG us = MicrosSince(g_lastFgQpc, &now);
-	if (g_lastFgQpc && us >= 0 && us < kFgCheckUs)
+	const LONGLONG cacheUs = g_isForeground ? kFgCheckUs : 2000;
+	if (g_lastFgQpc && us >= 0 && us < cacheUs)
 		return g_isForeground;
 	g_lastFgQpc = now;
 
 	HWND fg = GetForegroundWindow();
 	DWORD pid = 0;
-	g_isForeground = (fg != nullptr && GetWindowThreadProcessId(fg, &pid) != 0 && pid == GetCurrentProcessId());
+	bool curFg = (fg != nullptr && GetWindowThreadProcessId(fg, &pid) != 0 && pid == GetCurrentProcessId());
+	if (!curFg && g_isForeground)
+		ClearAllSlotButtons();
+	g_isForeground = curFg;
 	if (g_rawWnd && ShouldSuppressLegacy(fg) != g_legacySuppressed)
 		EnsureRawRegistration(g_rawWnd);
 	return g_isForeground;
@@ -249,16 +371,16 @@ static inline WPARAM CurrentKeyFlags()
 	return f;
 }
 
-static bool ReadClientCursor(HWND w, POINT &out)
+static bool ReadClientCursor(HWND w, POINT &out, bool requireInsideClient)
 {
 	POINT pt = {};
 	if (!GetCursorPos(&pt) || !ScreenToClient(w, &pt)) return false;
 	if (g_clientW <= 0 || g_clientH <= 0) RefreshTargetMetrics();
-	if (g_clientW > 0) {
+	if (g_clientW > 0 && g_clientH > 0) {
+		if (requireInsideClient && (pt.x < 0 || pt.y < 0 || pt.x >= g_clientW || pt.y >= g_clientH))
+			return false;
 		if (pt.x < 0) pt.x = 0;
 		else if (pt.x >= g_clientW) pt.x = g_clientW - 1;
-	}
-	if (g_clientH > 0) {
 		if (pt.y < 0) pt.y = 0;
 		else if (pt.y >= g_clientH) pt.y = g_clientH - 1;
 	}
@@ -275,18 +397,13 @@ static void PostLegacyMouseMove()
 	if (g_lastPostQpc && us >= 0 && us < kCursorPostUs) return;
 	g_lastPostQpc = now;
 
-	// During 3D gameplay (cursor hidden and pause menu closed), GTA:SA reads mouse strictly from DirectInput;
-	// skip synthetic WM_MOUSEMOVE so the game thread WndProc and DINPUT8 subclass never wake up on mouse movement.
-	CURSORINFO ci = {};
-	ci.cbSize = sizeof(ci);
-	const bool cursorVisible = (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0);
-	BYTE menuActive = 0;
-	SafeReadBytes((const void *)kGtaMenuActive, &menuActive, 1);
-	if (!cursorVisible && !menuActive)
+	// During pure 3D gameplay (no ESC menu, no SA-MP/ImGui/SAMPFUNCS cursor lock, OS cursor hidden),
+	// GTA:SA reads mouse strictly from DirectInput; skip synthetic WM_MOUSEMOVE.
+	if (IsPure3DGameplay())
 		return;
 
 	POINT pt = {};
-	if (!ReadClientCursor(w, pt)) return;
+	if (!ReadClientCursor(w, pt, true)) return;
 	if (pt.x == g_lastPostedX && pt.y == g_lastPostedY) return;
 	g_lastPostedX = pt.x;
 	g_lastPostedY = pt.y;
@@ -296,10 +413,13 @@ static void PostLegacyMouseMove()
 static void PostLegacyButton(HWND w, int idx, bool down, UINT downMsg, UINT upMsg, UINT dblMsg, WPARAM mkBit, WORD xBtn)
 {
 	POINT pt = {};
-	if (!ReadClientCursor(w, pt)) return;
+	if (!ReadClientCursor(w, pt, down)) return;
+	LPARAM lp = MAKELPARAM(pt.x, pt.y);
+	// Always sync cursor position before posting a button press so UIs relying on WM_MOUSEMOVE hover match.
+	if (down && (pt.x != g_lastPostedX || pt.y != g_lastPostedY))
+		PostMessageA(w, WM_MOUSEMOVE, CurrentKeyFlags(), lp);
 	g_lastPostedX = pt.x;
 	g_lastPostedY = pt.y;
-	LPARAM lp = MAKELPARAM(pt.x, pt.y);
 
 	if (down) {
 		g_mkFlags |= mkBit;
@@ -361,10 +481,65 @@ static inline void AccumButton(Accumulator &s, USHORT flags, USHORT downF, USHOR
 		InterlockedAnd(&s.buttonsDown, ~(1L << bit));
 }
 
+static inline void ReleaseButtonsOnly(USHORT flags)
+{
+	if (!flags) return;
+	LONG clearMask = 0;
+	if (flags & RI_MOUSE_LEFT_BUTTON_UP)   clearMask |= (1L << 0);
+	if (flags & RI_MOUSE_RIGHT_BUTTON_UP)  clearMask |= (1L << 1);
+	if (flags & RI_MOUSE_MIDDLE_BUTTON_UP) clearMask |= (1L << 2);
+	if (flags & RI_MOUSE_BUTTON_4_UP)      clearMask |= (1L << 3);
+	if (flags & RI_MOUSE_BUTTON_5_UP)      clearMask |= (1L << 4);
+	if (!clearMask) return;
+	for (int i = 0; i < kMaxSlots; ++i) {
+		if (!g_slots[i].active) continue;
+		InterlockedAnd(&g_slots[i].buttonsDown, ~clearMask);
+	}
+}
+
+static void TrackPollingRate()
+{
+	if (g_highPollingDetected) return;
+	LONGLONG now = QpcNow();
+	if (!g_rateWinStart) {
+		g_rateWinStart = now;
+		g_rateWinPkts = 1;
+		return;
+	}
+	LONGLONG dtUs = ((now - g_rateWinStart) * 1000000LL) / g_qpcFreq;
+	if (dtUs > 250000LL || dtUs < 0) {
+		g_rateWinStart = now;
+		g_rateWinPkts = 1;
+		return;
+	}
+	++g_rateWinPkts;
+	if (dtUs >= 100000LL) {
+		int hz = (int)((g_rateWinPkts * 1000000LL) / dtUs);
+		if (hz >= kHighPollingHzThreshold) {
+			g_highPollingDetected = true;
+			Log("HighPollingMouseFix: detected high-polling mouse (~%d Hz) - enabling RIDEV_NOLEGACY during 3D gameplay", hz);
+			if (g_rawWnd)
+				EnsureRawRegistration(g_rawWnd);
+		}
+		g_rateWinStart = now;
+		g_rateWinPkts = 0;
+	}
+}
+
 static void HandleRawMouse(const RAWMOUSE &m)
 {
-	if (!CheckGameForeground()) return;
+	if (InterlockedCompareExchange(&g_fallbackToReal, 0, 0) != 0)
+		return;
+	USHORT flags = m.usButtonFlags;
+	// Capture whether Windows suppressed legacy messages when THIS packet was generated,
+	// before CheckGameForeground() potentially transitions RIDEV_NOLEGACY for future packets.
+	const bool wasSuppressed = g_legacySuppressed;
+	if (!CheckGameForeground()) {
+		ReleaseButtonsOnly(flags);
+		return;
+	}
 	InterlockedIncrement(&g_packetsTotal);
+	TrackPollingRate();
 
 	LONG dx = 0, dy = 0;
 	if (m.usFlags & MOUSE_MOVE_ABSOLUTE) {
@@ -381,7 +556,6 @@ static void HandleRawMouse(const RAWMOUSE &m)
 		dy = m.lLastY;
 	}
 
-	USHORT flags = m.usButtonFlags;
 	LONG wheel = (flags & RI_MOUSE_WHEEL) ? (SHORT)m.usButtonData : 0;
 
 	for (int i = 0; i < kMaxSlots; ++i) {
@@ -399,7 +573,7 @@ static void HandleRawMouse(const RAWMOUSE &m)
 		}
 	}
 
-	if (g_legacySuppressed) {
+	if (wasSuppressed) {
 		if (dx || dy) PostLegacyMouseMove();
 		if (flags || wheel) PostLegacyButtonsAndWheel(flags, wheel);
 	}
@@ -420,7 +594,7 @@ static LRESULT CALLBACK RawWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
 	if (msg == WM_INPUT) {
 		ProcessRawHandle(reinterpret_cast<HRAWINPUT>(lp));
-		return 0;
+		return DefWindowProcW(wnd, msg, wp, lp);
 	}
 	if (msg == kMsgSyncTarget) {
 		g_lastPostedX = -1;
@@ -439,6 +613,8 @@ static LRESULT CALLBACK RawWndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static DWORD WINAPI RawInputThread(LPVOID)
 {
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
 	WNDCLASSEXW wc = {};
 	wc.cbSize = sizeof(wc);
 	wc.lpfnWndProc = RawWndProc;
@@ -451,7 +627,7 @@ static DWORD WINAPI RawInputThread(LPVOID)
 		SetEvent(g_rawReadyEv);
 		return 0;
 	}
-	if (!RegisterRawMouse(g_rawWnd, ShouldSuppressLegacy(GetForegroundWindow()))) {
+	if (!RegisterRawMouse(g_rawWnd, false)) {
 		DestroyWindow(g_rawWnd);
 		g_rawWnd = nullptr;
 		SetEvent(g_rawReadyEv);
@@ -465,9 +641,14 @@ static DWORD WINAPI RawInputThread(LPVOID)
 	while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
 		if (msg.message == WM_INPUT) {
 			ProcessRawHandle(reinterpret_cast<HRAWINPUT>(msg.lParam));
+			DefWindowProcW(msg.hwnd, msg.message, msg.wParam, msg.lParam);
 			MSG q = {};
-			while (PeekMessageW(&q, nullptr, WM_INPUT, WM_INPUT, PM_REMOVE))
+			int drained = 0;
+			while (drained < kMaxRawDrainPerIter && PeekMessageW(&q, nullptr, WM_INPUT, WM_INPUT, PM_REMOVE)) {
 				ProcessRawHandle(reinterpret_cast<HRAWINPUT>(q.lParam));
+				DefWindowProcW(q.hwnd, q.message, q.wParam, q.lParam);
+				++drained;
+			}
 			HANDLE ev = reinterpret_cast<HANDLE>((intptr_t)InterlockedCompareExchange(&g_notifyEvAtomic, 0, 0));
 			if (ev) SetEvent(ev);
 			continue;
@@ -569,8 +750,26 @@ class RawMouseDevice8 final : public BaseDev {
 	volatile LONG m_refs = 1;
 	int m_slot = -1;
 	bool m_acquired = false;
+	bool m_haveCoop = false;
+	bool m_realReady = false;
+	HWND m_coopHwnd = nullptr;
+	DWORD m_coopFlags = 0;
 	ULONG m_prevButtons = 0;
 	DWORD m_seq = 0;
+
+	bool UseRealFallback()
+	{
+		if (m_slot < 0) return true;
+		if (!InterlockedCompareExchange(&g_fallbackToReal, 0, 0)) return false;
+		if (!m_realReady && m_real) {
+			m_realReady = true;
+			if (m_haveCoop)
+				m_real->SetCooperativeLevel(m_coopHwnd, m_coopFlags);
+			if (m_acquired)
+				m_real->Acquire();
+		}
+		return true;
+	}
 
 public:
 	explicit RawMouseDevice8(BaseDev *real) : m_real(real)
@@ -611,8 +810,11 @@ public:
 
 	HRESULT STDMETHODCALLTYPE Acquire() override
 	{
-		if (m_slot < 0) return m_real ? m_real->Acquire() : DIERR_GENERIC;
 		EnsureTargetHwndFallback();
+		if (UseRealFallback()) {
+			m_acquired = true;
+			return m_real ? m_real->Acquire() : DIERR_GENERIC;
+		}
 		if (!m_acquired) {
 			ResetSlot(m_slot);
 			m_acquired = true;
@@ -621,19 +823,20 @@ public:
 	}
 	HRESULT STDMETHODCALLTYPE Unacquire() override
 	{
-		if (m_slot < 0) return m_real ? m_real->Unacquire() : DI_OK;
 		m_acquired = false;
+		if (UseRealFallback()) return m_real ? m_real->Unacquire() : DI_OK;
 		ResetSlot(m_slot);
 		return DI_OK;
 	}
 	HRESULT STDMETHODCALLTYPE GetDeviceState(DWORD cbData, LPVOID lpvData) override
 	{
-		if (m_slot < 0) return m_real ? m_real->GetDeviceState(cbData, lpvData) : DIERR_GENERIC;
+		if (UseRealFallback()) return m_real ? m_real->GetDeviceState(cbData, lpvData) : DIERR_GENERIC;
 		if (!lpvData) return E_POINTER;
 		if (!m_acquired) return DIERR_NOTACQUIRED;
 		if (cbData != sizeof(DIMOUSESTATE) && cbData != sizeof(DIMOUSESTATE2))
 			return DIERR_INVALIDPARAM;
 
+		InterlockedExchange(&g_lastPollTick, (LONG)GetTickCount());
 		MouseSample s = {};
 		TakeSlot(m_slot, s);
 		memset(lpvData, 0, cbData);
@@ -648,10 +851,12 @@ public:
 	}
 	HRESULT STDMETHODCALLTYPE GetDeviceData(DWORD cbObjectData, LPDIDEVICEOBJECTDATA rgdod, LPDWORD pdwInOut, DWORD dwFlags) override
 	{
-		if (m_slot < 0) return m_real ? m_real->GetDeviceData(cbObjectData, rgdod, pdwInOut, dwFlags) : DIERR_GENERIC;
+		if (UseRealFallback()) return m_real ? m_real->GetDeviceData(cbObjectData, rgdod, pdwInOut, dwFlags) : DIERR_GENERIC;
 		if (!pdwInOut) return E_POINTER;
 		if (!m_acquired) { *pdwInOut = 0; return DIERR_NOTACQUIRED; }
 		if (cbObjectData < sizeof(DIDEVICEOBJECTDATA)) { *pdwInOut = 0; return DIERR_INVALIDPARAM; }
+
+		InterlockedExchange(&g_lastPollTick, (LONG)GetTickCount());
 
 		const DWORD cap = *pdwInOut;
 		if (dwFlags & DIGDD_PEEK) {
@@ -697,10 +902,12 @@ public:
 	HRESULT STDMETHODCALLTYPE SetCooperativeLevel(HWND hwnd, DWORD flags) override
 	{
 		SetTargetHwnd(hwnd);
-		if (m_slot < 0)
+		m_coopHwnd = hwnd;
+		m_coopFlags = flags;
+		m_haveCoop = true;
+		if (UseRealFallback())
 			return m_real ? m_real->SetCooperativeLevel(hwnd, flags) : DI_OK;
 		// Do not forward to m_real: avoids DINPUT8.dll installing its WndProc subclass on the game window for mouse.
-		(void)flags;
 		return DI_OK;
 	}
 	HRESULT STDMETHODCALLTYPE GetObjectInfo(ObjInst *p, DWORD o, DWORD h) override { return m_real ? m_real->GetObjectInfo(p, o, h) : DIERR_GENERIC; }
@@ -716,7 +923,7 @@ public:
 	HRESULT STDMETHODCALLTYPE Escape(LPDIEFFESCAPE p) override { return m_real ? m_real->Escape(p) : E_NOTIMPL; }
 	HRESULT STDMETHODCALLTYPE Poll() override
 	{
-		if (m_slot < 0) return m_real ? m_real->Poll() : DIERR_GENERIC;
+		if (UseRealFallback()) return m_real ? m_real->Poll() : DIERR_GENERIC;
 		return m_acquired ? DI_OK : DIERR_NOTACQUIRED;
 	}
 	HRESULT STDMETHODCALLTYPE SendDeviceData(DWORD a, LPCDIDEVICEOBJECTDATA b, LPDWORD c, DWORD d) override { return m_real ? m_real->SendDeviceData(a, b, c, d) : E_NOTIMPL; }
@@ -773,7 +980,7 @@ public:
 			auto *proxy = new (std::nothrow) RawMouseDevice8<BaseDev>(*lplpDevice);
 			if (proxy) {
 				*lplpDevice = proxy;
-				Log("HighPollingMouseFix: DirectInput8 SysMouse offloaded to Raw Input thread (RIDEV_NOLEGACY)");
+				Log("HighPollingMouseFix: DirectInput8 SysMouse offloaded to Raw Input thread (auto RIDEV_NOLEGACY >=1400 Hz)");
 			}
 		}
 		return hr;

@@ -30,7 +30,7 @@ jobs:
         id: hash
         shell: pwsh
         run: |
-          $file = "build\ModernFpsBoostBySoftikInquisitor(vk-miurawr).asi"
+          $file = "build\ModernFpsBoost.asi"
           $sha = (Get-FileHash $file -Algorithm SHA256).Hash
           $size = (Get-Item $file).Length
           echo "sha256=$sha" >> $env:GITHUB_OUTPUT
@@ -41,7 +41,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ModernFpsBoost
-          path: build/ModernFpsBoostBySoftikInquisitor(vk-miurawr).asi
+          path: build/ModernFpsBoost.asi
           if-no-files-found: error
 
       - name: Publish Immutable Release
@@ -54,13 +54,13 @@ jobs:
           $sha = "${{ github.sha }}"
           $hash = "${{ steps.hash.outputs.sha256 }}"
           $runUrl = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          $file = "build\ModernFpsBoostBySoftikInquisitor(vk-miurawr).asi"
+          $file = "build\ModernFpsBoost.asi"
           $bt = [char]96
           $lines = @(
             "**ModernFpsBoost $tag**: оптимизация FPS для GTA:SA 1.0 US и SA-MP ${bt}0.3.7 R1 / R2 / R3-1 / R4 / R5-1 / 0.3.DL-R1${bt}."
             ""
             "### Установка"
-            "1. Скачайте ${bt}ModernFpsBoostBySoftikInquisitor.vk-miurawr.asi${bt}."
+            "1. Скачайте ${bt}ModernFpsBoost.asi${bt}."
             "2. Положите файл в корень папки с GTA:SA (рядом с ${bt}gta_sa.exe${bt})."
             "3. Меню настроек и профайлеров открывается в игре по клавише **F9**."
             ""

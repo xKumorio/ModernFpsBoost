@@ -9,12 +9,12 @@ Author: [Softik Inquisitor](https://vk.ru/miurawr)
 
 ## Download
 
-* **Direct download (latest CI build):** [ModernFpsBoostBySoftikInquisitor.vk-miurawr.asi](https://github.com/xKumorio/ModernFpsBoost/releases/latest/download/ModernFpsBoostBySoftikInquisitor.vk-miurawr.asi)
+* **Direct download (latest CI build):** [ModernFpsBoost.asi](https://github.com/xKumorio/ModernFpsBoost/releases/latest/download/ModernFpsBoost.asi)
 * **Releases page:** [Releases](https://github.com/xKumorio/ModernFpsBoost/releases)
 * **CI builds from source:** [GitHub Actions](https://github.com/xKumorio/ModernFpsBoost/actions)
 
 ### Installation
-1. Drop `ModernFpsBoostBySoftikInquisitor.vk-miurawr.asi` into your GTA:SA root folder (next to `gta_sa.exe`).
+1. Drop `ModernFpsBoost.asi` into your GTA:SA root folder (next to `gta_sa.exe`).
 2. `ModernFpsBoost.ini` is generated automatically on first launch.
 3. To switch everything to English (menu + `.ini` comments), set `english=1` under `[Language]` at the very top of `ModernFpsBoost.ini` (or toggle **Language -> English** in the **F9 -> Settings** tab). On next launch, `.ini` comments rewrite to English automatically while preserving all your settings.
 4. Press **F9** in-game to open the settings menu, live fix stats, and built-in Lua / SA-MP / GTA / Stutter profilers.
@@ -49,7 +49,7 @@ Requires Visual Studio 2022 (C++ x86 build tools):
 build.bat
 ```
 
-Output binary: `build\ModernFpsBoostBySoftikInquisitor(vk-miurawr).asi`.
+Output binary: `build\ModernFpsBoost.asi`.
 
 ---
 

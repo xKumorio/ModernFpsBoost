@@ -1,6 +1,6 @@
 // ModernFpsBoost - Copyright (c) 2026 Softik Inquisitor (https://vk.ru/miurawr). All rights reserved.
 // Copying, redistribution or reuse of this file without the author's permission is prohibited.
-// ModernFpsBoostBySoftikInquisitor(vk-miurawr).asi (by Softik Inquisitor) - FPS fixes for GTA SA 1.0 US + SA-MP 0.3.7 R1-R5 / 0.3.DL.
+// ModernFpsBoost.asi (by Softik Inquisitor) - FPS fixes for GTA SA 1.0 US + SA-MP 0.3.7 R1-R5 / 0.3.DL.
 //
 // Every fix is its own ini section (see src/fixes/registry.cpp for the list). gta_sa.exe fixes are
 // applied here in DllMain, before the game initializes; samp.dll fixes from a thread once SA-MP is

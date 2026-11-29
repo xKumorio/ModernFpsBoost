@@ -56,11 +56,13 @@ static int g_vtCount;
 
 static IDirect3DDevice9 *g_outerDevice;
 static void **g_outerVt;
-static bool g_realHooked, g_singleHook;
+static bool g_realHooked, g_singleHook, g_realThrashing;
 static IDirect3DDevice9 *g_realDevice;
 static thread_local int g_presentDepth;
 static thread_local bool g_frameDrawn, g_realSeen;
 static bool g_useOuter;
+static DWORD g_realResetWinStart;
+static int g_realResetCount, g_pathLogCount;
 static volatile DWORD g_lastFrameTick;
 static bool g_hwThreadStarted;
 
@@ -803,8 +805,10 @@ static bool EnsureRealHooks(IDirect3DDevice9 *dev, bool singleHook, bool logRest
 				PatchVtableSlot(&vt[kVtReset], (void *)hkReset);
 		}
 	}
-	if (restoredPresent && logRestore)
+	if (restoredPresent && logRestore && g_pathLogCount < 4) {
+		++g_pathLogCount;
 		Log("Menu: real device Present restored after vtable reset (vt %p)", vt);
+	}
 	return true;
 }
 
@@ -816,7 +820,7 @@ static HRESULT __stdcall hkReset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *p
 	Reset_t orig = entry ? entry->origReset : nullptr;
 	if (!orig) return D3D_OK;
 	HRESULT hr = orig(dev, pp);
-	if (dev == g_realDevice || (g_singleHook && dev == g_outerDevice))
+	if (!g_realThrashing && (dev == g_realDevice || (g_singleHook && dev == g_outerDevice)))
 		EnsureRealHooks(dev, g_singleHook, true);
 	return hr;
 }
@@ -897,7 +901,7 @@ static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, co
 		g_realHooked = true;
 		HookRealPresent(dev);
 	}
-	if (!g_singleHook && g_realDevice) {
+	if (!g_singleHook && g_realDevice && !g_realThrashing) {
 		// hkReset already restores real hooks immediately after Reset(); run the defensive
 		// VirtualQuery watchdog at 4 Hz (or immediately while in outer fallback) instead of per frame.
 		static DWORD s_lastRealCheckAt = 0;
@@ -910,7 +914,19 @@ static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, co
 				if (re && rvt && IsReadableRange(rvt, (kVtPresent + 1) * sizeof(void *)) &&
 				    ((re->origPresent && rvt[kVtPresent] == (void *)re->origPresent) ||
 				     (re->origReset && rvt[kVtReset] == (void *)re->origReset))) {
-					EnsureRealHooks(g_realDevice, false, true);
+					if (!g_realResetWinStart || (now - g_realResetWinStart) > 2000u) {
+						g_realResetWinStart = now;
+						g_realResetCount = 1;
+					} else {
+						++g_realResetCount;
+					}
+					if (g_realResetCount >= 4) {
+						g_realThrashing = true;
+						g_useOuter = true;
+						Log("Menu: real device vtable resets repeatedly (vt %p) - staying on outer Present", rvt);
+					} else {
+						EnsureRealHooks(g_realDevice, false, true);
+					}
 				}
 			}
 		}
@@ -926,7 +942,7 @@ static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, co
 	SpikePresentBegin();
 	HRESULT hr = orig(dev, a, b, w, r);
 	SpikePresentEnd(g_openAnim > 0);
-	if (!g_singleHook) {
+	if (!g_singleHook && !g_realThrashing) {
 		if (!g_realSeen) {
 			IDirect3DDevice9 *curReal = ResolveRealDevice(dev);
 			if (curReal && curReal != g_realDevice && EnsureRealHooks(curReal, false, false)) {
@@ -935,11 +951,17 @@ static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, co
 				Log("Menu: re-attached to new real device %p", curReal);
 			} else if (!g_useOuter) {
 				g_useOuter = true;
-				Log("Menu: render path outer Present fallback");
+				if (g_pathLogCount < 4) {
+					++g_pathLogCount;
+					Log("Menu: render path outer Present fallback");
+				}
 			}
 		} else if (g_useOuter) {
 			g_useOuter = false;
-			Log("Menu: render path real device Present");
+			if (g_pathLogCount < 4) {
+				++g_pathLogCount;
+				Log("Menu: render path real device Present");
+			}
 		}
 	}
 	--g_presentDepth;
@@ -994,6 +1016,9 @@ static void PollDeviceOnMainThread()
 		g_outerVt = curVt;
 		g_realHooked = false;
 		g_singleHook = false;
+		g_realThrashing = false;
+		g_realResetCount = 0;
+		g_realResetWinStart = 0;
 		g_realDevice = nullptr;
 		g_useOuter = false;
 

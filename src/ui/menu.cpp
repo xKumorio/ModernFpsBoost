@@ -381,13 +381,13 @@ static void DrawParams(Fix *f, float w)
 		ImGui::PopFont();
 		ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 2);
 		if (pr.i) {
-			SliderInt("##v", pr.i, (int)pr.min, (int)pr.max, "%d", w);
-			if (ImGui::IsItemEdited() && f->changed) f->changed();
-			if (ImGui::IsItemDeactivated()) g_ini.SetInt(f->section, pr.key, *pr.i);
+			bool edited = SliderInt("##v", pr.i, (int)pr.min, (int)pr.max, "%d", w);
+			if (edited && f->active && f->changed) f->changed();
+			if (ImGui::IsItemDeactivated() || (edited && !ImGui::IsItemActive())) g_ini.SetInt(f->section, pr.key, *pr.i);
 		} else {
-			SliderFloat("##v", pr.f, pr.min, pr.max, "%.0f", w);
-			if (ImGui::IsItemEdited() && f->changed) f->changed();
-			if (ImGui::IsItemDeactivated()) g_ini.SetFloat(f->section, pr.key, *pr.f);
+			bool edited = SliderFloat("##v", pr.f, pr.min, pr.max, "%.0f", w);
+			if (edited && f->active && f->changed) f->changed();
+			if (ImGui::IsItemDeactivated() || (edited && !ImGui::IsItemActive())) g_ini.SetFloat(f->section, pr.key, *pr.f);
 		}
 		ImGui::Dummy(ImVec2(0, 2));
 		ImGui::PopID();
@@ -1728,8 +1728,8 @@ static void DrawSettingsPage()
 	r.y += rowH;
 	ImGui::SetCursorScreenPos(SettingRow(r, iw, ICON_SUN_MOON, UiText("Вуаль фона", "\xB1\xB3\xBE\xB0\xD5\xDA\xD5\xD6", "Background veil"),
 	                                      UiText("Насколько плотно дымка приглушает акварельный фон за меню.", "\xB1\xB3\xBE\xB0\xD5\xDA\xD5\xD6\xB6\xD4\xCB\xAE\xB2\xCA\xB1\xB3\xBE\xB0\xB5\xC4\xD1\xB9\xB0\xB5\xB3\xCC\xB6\xC8\xA1\xA3", "How strongly the veil darkens the watercolor background."), 200, 20));
-	SliderInt("##dim", &g_ui.dim, 0, 100, "%d%%", 200);
-	if (ImGui::IsItemDeactivated()) SaveUiConfig();
+	bool dimEdited = SliderInt("##dim", &g_ui.dim, 0, 100, "%d%%", 200);
+	if (ImGui::IsItemDeactivated() || (dimEdited && !ImGui::IsItemActive())) SaveUiConfig();
 	dl->AddLine(ImVec2(r.x, r.y + rowH + 0.5f), ImVec2(r.x + iw, r.y + rowH + 0.5f), Col(pal::Line));
 
 	r.y += rowH;
@@ -1741,8 +1741,8 @@ static void DrawSettingsPage()
 	r.y += rowH;
 	ImGui::SetCursorScreenPos(SettingRow(r, iw, ICON_TIMER, UiText("Обновление счётчика", "\xBC\xC6\xCA\xFD\xC6\xF7\xCB\xA2\xD0\xC2", "Counter refresh"),
 	                                      UiText("Как часто обновляются цифры FPS, CPU и GPU (читаемость).", "FPS\xA1\xA2""CPU \xBA\xCD GPU \xCA\xFD\xD6\xB5\xB5\xC4\xCB\xA2\xD0\xC2\xBC\xE4\xB8\xF4\xA1\xA3", "How often FPS, CPU and GPU values are refreshed."), 200, 20));
-	SliderInt("##hudhz", &g_ui.overlayRefreshMs, 200, 1000, UiText("%d мс", "%d \xBA\xC1\xC3\xEB", "%d ms"), 200);
-	if (ImGui::IsItemDeactivated()) SaveUiConfig();
+	bool hzEdited = SliderInt("##hudhz", &g_ui.overlayRefreshMs, 200, 1000, UiText("%d мс", "%d \xBA\xC1\xC3\xEB", "%d ms"), 200);
+	if (ImGui::IsItemDeactivated() || (hzEdited && !ImGui::IsItemActive())) SaveUiConfig();
 	dl->AddLine(ImVec2(r.x, r.y + rowH + 0.5f), ImVec2(r.x + iw, r.y + rowH + 0.5f), Col(pal::Line));
 
 	ImGui::SetCursorScreenPos(ImVec2(p.x + left + 34, p.y + 20));

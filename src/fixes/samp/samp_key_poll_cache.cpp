@@ -22,7 +22,8 @@ static unsigned g_calls, g_skipped;
 
 static SHORT WINAPI hkGetAsyncKeyState(int vk)
 {
-	if (GetCurrentThreadId() != g_mainThread || g_intervalMs <= 0 || (unsigned)vk >= 256)
+	// Never cache mouse buttons (VK_LBUTTON..VK_XBUTTON2) so SAMPFUNCS/mousefix never see stale clicks.
+	if (GetCurrentThreadId() != g_mainThread || g_intervalMs <= 0 || (unsigned)vk >= 256 || vk <= VK_XBUTTON2)
 		return oGetAsyncKeyState(vk);
 
 	g_calls++;

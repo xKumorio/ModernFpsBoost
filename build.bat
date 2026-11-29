@@ -1,7 +1,7 @@
 @echo off
 rem ModernFpsBoost - Copyright (c) 2026 Softik Inquisitor (https://vk.ru/miurawr). All rights reserved.
 rem Copying, redistribution or reuse of this file without the author's permission is prohibited.
-rem Builds "build\ModernFpsBoostBySoftikInquisitor(vk-miurawr).asi" (x86, VS 2022). "build.bat map" also writes a .map file.
+rem Builds "build\ModernFpsBoost.asi" (x86, VS 2022). "build.bat map" also writes a .map file.
 setlocal
 
 if defined VSCMD_VER goto :have_vs
@@ -46,6 +46,6 @@ if not exist build\imgui\imgui.obj (
 )
 cl /nologo /MP /c /O2 /GL /Gw /arch:SSE2 /MT /EHsc /W3 /std:c++20 /utf-8 /DNDEBUG /I%IMGUI% /Fobuild\obj\ ^
 	src\main.cpp src\core\*.cpp src\fixes\*.cpp src\fixes\gta\*.cpp src\fixes\samp\*.cpp src\fixes\external\*.cpp src\profilers\*.cpp src\ui\*.cpp || exit /b 1
-link /nologo /DLL /LTCG /OPT:REF /OPT:ICF "/OUT:build\ModernFpsBoostBySoftikInquisitor(vk-miurawr).asi" %MAP% build\obj\*.obj build\imgui\*.obj build\obj\plugin.res ^
+link /nologo /DLL /LTCG /OPT:REF /OPT:ICF "/OUT:build\ModernFpsBoost.asi" %MAP% build\obj\*.obj build\imgui\*.obj build\obj\plugin.res ^
 	user32.lib kernel32.lib shell32.lib ole32.lib windowscodecs.lib imm32.lib || exit /b 1
-echo OK: "build\ModernFpsBoostBySoftikInquisitor(vk-miurawr).asi"
+echo OK: "build\ModernFpsBoost.asi"
