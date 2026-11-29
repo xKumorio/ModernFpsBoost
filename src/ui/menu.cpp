@@ -50,6 +50,7 @@ static const FixIcon kFixIcons[] = {
 	{ "ObjectPrefetch", ICON_TAG }, { "SampfuncsDrawFast", ICON_PLUG_ZAP }, { "SearchLightCull", ICON_EYE_OFF }, { "ColLoadedCache", ICON_LAYERS },
 	{ "SampTextMemset", ICON_MESSAGE_SQUARE_TEXT }, { "AccessoryFindCache", ICON_GLASSES },
 	{ "MaterialFontCache", ICON_SIGNPOST }, { "GangZoneCull", ICON_MAP }, { "RadarBatch", ICON_LAYERS }, { "AudioSleepFix", ICON_VOLUME_2 }, { "SkyboxLogOff", ICON_CLOUD_MOON },
+	{ "ArizonaSjljTlsFast", ICON_CPU }, { "ArizonaModuleHandleCache", ICON_SEARCH }, { "ArizonaFileAttrCache", ICON_SEARCH }, { "ArizonaChatLosCache", ICON_SCAN_EYE }, { "ArizonaCefPedCache", ICON_SEARCH },
 };
 
 static int g_tab;
@@ -73,8 +74,8 @@ static const char *FixIconOf(const Fix *f)
 
 // the fixes page lists them by how much they give, most first; unlisted ones go last
 static const char *const kFixOrder[] = {
-	"DrawDistance", "VehicleLod", "TextCache", "OcclusionOff", "MessagePumpFix", "HighPollingMouseFix", "StreamMemBoost", "RemotePedPhysics", "ColTriSSE", "ColBoxSSE", "CMatrixSSE", "SampfuncsDrawFast", "SilentPatchObjectFix", "FxParticlesSSE", "PlayerTagState", "SampStateBlockFix", "HealthBarBatch", "LuaMemProtectCache", "NametagLOSCache", "AnimBlendSSE", "ObjectDrawLastFast", "FrustumSSE", "FrameSyncFast", "ColLinesSSE", "SampKeyPollCache", "SkinMatrixSSE", "AsiMemProtectCache", "FastAtan2SSE", "ObjectMatTextFast", "FastStricmpSSE", "MsgKeysFast", "SearchLightCull", "SampObjectCull", "SampModelWait", "StreamBudget", "ModelNameLookup", "RemoteInAir", "RefPool", "PedDrawDistance", "ObjectSkip", "RadarBatch", "GangZoneCull",
-	"MatrixSSE", "AnimMathSSE", "EnvMapCache", "CursorCenterFix", "PlayerLoop", "ColPlaneCache", "UnprotectCache", "ObjectFindCache", "AccessoryFindCache", "FtolSSE3", "FloorSSE4",
+	"ArizonaSjljTlsFast", "ArizonaModuleHandleCache", "DrawDistance", "VehicleLod", "TextCache", "OcclusionOff", "ArizonaFileAttrCache", "MessagePumpFix", "HighPollingMouseFix", "StreamMemBoost", "RemotePedPhysics", "ColTriSSE", "ColBoxSSE", "CMatrixSSE", "SampfuncsDrawFast", "ArizonaChatLosCache", "SilentPatchObjectFix", "FxParticlesSSE", "PlayerTagState", "SampStateBlockFix", "HealthBarBatch", "LuaMemProtectCache", "NametagLOSCache", "AnimBlendSSE", "ObjectDrawLastFast", "FrustumSSE", "FrameSyncFast", "ColLinesSSE", "SampKeyPollCache", "SkinMatrixSSE", "AsiMemProtectCache", "FastAtan2SSE", "ObjectMatTextFast", "FastStricmpSSE", "MsgKeysFast", "SearchLightCull", "SampObjectCull", "SampModelWait", "StreamBudget", "ModelNameLookup", "RemoteInAir", "RefPool", "PedDrawDistance", "ObjectSkip", "RadarBatch", "GangZoneCull",
+	"MatrixSSE", "AnimMathSSE", "EnvMapCache", "CursorCenterFix", "PlayerLoop", "ColPlaneCache", "UnprotectCache", "ObjectFindCache", "ArizonaCefPedCache", "AccessoryFindCache", "FtolSSE3", "FloorSSE4",
 	"ObjectPrefetch", "SampTextMemset", "ColLoadedCache", "AudioSleepFix", "MaterialFontCache", "SkyboxLogOff",
 };
 
@@ -86,11 +87,13 @@ static int FixRank(const Fix *f)
 }
 
 static bool IsProfiler(const Fix *f) { return f == &g_fixLuaProfiler || f == &g_fixSampProfiler; }
+static bool IsVisibleFix(const Fix *f) { return !IsProfiler(f) && (!f->arizonaOnly || IsArizonaLauncher()); }
 
-enum Group { GROUP_ALL, GROUP_GTA, GROUP_SAMP, GROUP_OTHER };
+enum Group { GROUP_ALL, GROUP_GTA, GROUP_SAMP, GROUP_OTHER, GROUP_ARIZONA };
 
 static Group GroupOf(const Fix *f)
 {
+	if (f->arizonaOnly) return GROUP_ARIZONA;
 	if (f->gta) return GROUP_GTA;
 	if (f == &g_fixSampfuncsDrawFast || f == &g_fixLuaMemProtectCache || f == &g_fixAsiMemProtectCache || f == &g_fixSilentPatchObjectFix || f == &g_fixAudioSleepFix || f == &g_fixSkyboxLogOff) return GROUP_OTHER;
 	return GROUP_SAMP;
@@ -510,15 +513,19 @@ static void DrawFixesPage()
 	PageHeader(TabText(TAB_FIXES));
 	float full = ImGui::GetContentRegionAvail().x;
 	float x0 = ImGui::GetCursorPosX(), y0 = ImGui::GetCursorPosY();
-	const char *groups[] = { UiText("Все", "\xC8\xAB\xB2\xBF", "All"), "GTA", "SA-MP", UiText("Другие моды", "\xC6\xE4\xCB\xFB\xC4\xA3\xD7\xE9", "Other mods") };
-	if (Segmented("groups", groups, 4, &g_group)) g_tabSince = ImGui::GetTime();
-	ImGui::SetCursorPos(ImVec2(x0 + full - 260 - 10, y0));
-	SearchBox("##fixsearch", g_fixSearch, sizeof(g_fixSearch), 260, UiText("Поиск фикса", "\xCB\xD1\xCB\xF7\xD3\xC5\xBB\xAF\xCF\xEE", "Search fixes"));
+	const bool isAz = IsArizonaLauncher();
+	const char *groups[] = { UiText("Все", "\xC8\xAB\xB2\xBF", "All"), "GTA", "SA-MP", UiText("Другие моды", "\xC6\xE4\xCB\xFB\xC4\xA3\xD7\xE9", "Other mods"), "Arizona" };
+	if (!isAz && g_group >= GROUP_ARIZONA) g_group = GROUP_ALL;
+	if (Segmented("groups", groups, isAz ? 5 : 4, &g_group)) g_tabSince = ImGui::GetTime();
+	float segRight = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + ImGui::GetScrollX();
+	float searchW = ImMin(260.0f, ImMax(140.0f, (x0 + full - 10) - (segRight + 12)));
+	ImGui::SetCursorPos(ImVec2(x0 + full - searchW - 10, y0));
+	SearchBox("##fixsearch", g_fixSearch, sizeof(g_fixSearch), searchW, UiText("Поиск фикса", "\xCB\xD1\xCB\xF7\xD3\xC5\xBB\xAF\xCF\xEE", "Search fixes"));
 	ImGui::SetCursorPos(ImVec2(x0, y0 + 34 + 10));
 
 	int total = 0, working = 0;
 	for (int i = 0; i < n; i++)
-		if (!IsProfiler(fixes[i])) total++, working += fixes[i]->enabled && fixes[i]->active;
+		if (IsVisibleFix(fixes[i])) total++, working += fixes[i]->enabled && fixes[i]->active;
 	ImGui::PushFont(UiFont(g_fonts.tiny));
 	ImVec2 dp = ImGui::GetCursorScreenPos();
 	Dot(ImVec2(dp.x + 5, dp.y + ImGui::GetFontSize() * 0.5f + 1), working ? pal::Ok : pal::Warn, false);
@@ -542,7 +549,7 @@ static void DrawFixesPage()
 	std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return FixRank(fixes[a]) < FixRank(fixes[b]); });
 	for (int i : order) {
 		Fix *f = fixes[i];
-		if (IsProfiler(f) || (g_group != GROUP_ALL && GroupOf(f) != g_group)) continue;
+		if (!IsVisibleFix(f) || (g_group != GROUP_ALL && GroupOf(f) != g_group)) continue;
 		FixText text = UiFixText(f);
 		bool match = Matches(text.title, needle) || Matches(text.gain, needle) || Matches(text.summary, needle) ||
 		             Matches(text.details, needle) || Matches(f->section, needle);

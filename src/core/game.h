@@ -29,6 +29,9 @@ static inline void *LocalPed() { return *(void **)kLocalPlayerPed; }
 // gta_sa.exe 1.0 US: checked in DllMain before any patch ([ColPlaneCache] rewrites the bytes it looks at)
 bool IsGta10US();
 
+// Arizona RP launcher environment (arizona.asi / core.asi / _chat.asi present or loaded)
+bool IsArizonaLauncher();
+
 // CPlaceable position: the matrix's if it has one
 static inline const float *EntityPos(const void *e)
 {

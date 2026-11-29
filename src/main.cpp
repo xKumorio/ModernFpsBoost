@@ -23,6 +23,7 @@ static DWORD WINAPI AttachThread(LPVOID)
 			Log("samp.dll of an unknown version (entry %08lX) - SA-MP fixes off, GTA fixes and the menu work", entry);
 			return 0;
 		}
+		MemoryBarrier();
 		g_samp = (BYTE *)samp;
 		static bool loggedSamp;
 		if (!loggedSamp) {

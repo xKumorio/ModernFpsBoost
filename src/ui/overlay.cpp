@@ -40,15 +40,29 @@ enum { CURSOR_NONE = 0, CURSOR_LOCKCAMANDCONTROL = 2 };
 
 typedef HRESULT(__stdcall *Reset_t)(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *);
 typedef HRESULT(__stdcall *Present_t)(IDirect3DDevice9 *, const RECT *, const RECT *, HWND, const RGNDATA *);
-static Reset_t oReset;
-static Present_t oPresentOuter, oPresent;
+
+// Per-vtable dispatch table owned strictly by the GTA main thread.
+// Eliminates background-thread vtable patching races, freed-proxy UAF on unhook, and `this`-pointer
+// mismatches when a late proxy (SA-MP / SAMPFUNCS / ENB / Arizona) wraps an already-hooked device.
+struct HookedVt {
+	void     **vt;
+	Present_t  origPresent;
+	Reset_t    origReset;
+	bool       isReal;
+};
+static constexpr int kMaxHookedVts = 16;
+static HookedVt g_vtTable[kMaxHookedVts];
+static int g_vtCount;
+
 static IDirect3DDevice9 *g_outerDevice;
 static void **g_outerVt;
 static bool g_realHooked, g_singleHook;
 static IDirect3DDevice9 *g_realDevice;
-static thread_local bool g_insideOuter, g_frameDrawn, g_realSeen;
+static thread_local int g_presentDepth;
+static thread_local bool g_frameDrawn, g_realSeen;
 static bool g_useOuter;
 static volatile DWORD g_lastFrameTick;
+static bool g_hwThreadStarted;
 
 static HWND g_window;
 static WNDPROC g_prevProc;
@@ -132,7 +146,7 @@ static bool MenuInput(HWND w, UINT m, WPARAM wp, LPARAM lp)
 			g_open = false;
 			if (g_spLocked) SetSingleplayerCursor(false);
 		}
-		if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && (int)wp == g_ui.key && !(lp & (1 << 30)))
+		if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && (int)wp == g_ui.key && !(lp & (1 << 29)) && !(lp & (1 << 30)))
 			Log("Menu: key 0x%02X ignored (Present hook not receiving frames yet)", g_ui.key);
 		return false;
 	}
@@ -145,7 +159,8 @@ static bool MenuInput(HWND w, UINT m, WPARAM wp, LPARAM lp)
 			g_captureKey = false;
 			return true;
 		}
-		if ((int)wp == g_ui.key) {
+		// Ignore Alt+key combos (bit 29 = KF_ALTDOWN) so NVIDIA ShadowPlay Alt+F9/Alt+F10 never toggle our menu
+		if ((int)wp == g_ui.key && !(lp & (1 << 29))) {
 			if (!(lp & (1 << 30))) {
 				g_open = !g_open;
 				Log("Menu: key 0x%02X, %s", g_ui.key, g_open ? "open" : "closed");
@@ -159,7 +174,7 @@ static bool MenuInput(HWND w, UINT m, WPARAM wp, LPARAM lp)
 			return true;
 		}
 	}
-	if ((m == WM_KEYUP || m == WM_SYSKEYUP) && (int)wp == g_ui.key) return true;
+	if ((m == WM_KEYUP || m == WM_SYSKEYUP) && (int)wp == g_ui.key && !(lp & (1 << 29))) return true;
 	// releases always reach the game: a key held while the menu opened would stay pressed for it
 	if (m == WM_KEYUP || m == WM_SYSKEYUP) {
 		if (g_open && g_imgui) ImGui_ImplWin32_WndProcHandler(w, m, wp, lp);
@@ -270,7 +285,8 @@ static void SetSingleplayerCursor(bool lock)
 // In singleplayer (no SA-MP), fall back to SetSingleplayerCursor + ImGui software cursor.
 static void UpdateCursor()
 {
-	int want = g_open ? CURSOR_LOCKCAMANDCONTROL : CURSOR_NONE;
+	const int want = g_open ? CURSOR_LOCKCAMANDCONTROL : CURSOR_NONE;
+	if (want == CURSOR_NONE && g_cursorMode == CURSOR_NONE) return;
 	DWORD now = GetTickCount();
 	if (want != g_cursorMode || (want != CURSOR_NONE && now - g_cursorAt > 500)) {
 		if (SetSampCursor(want)) {
@@ -560,8 +576,16 @@ static void OnFrame(IDirect3DDevice9 *device)
 	g_openAnim = g_open ? min(1.0f, g_openAnim + dt / 0.20f) : max(0.0f, g_openAnim - dt / 0.15f);
 	if (!g_open && g_openAnim < 0.01f) g_openAnim = 0;
 	const bool visible = (g_openAnim > 0 || g_ui.fpsOverlay);
-	InterlockedExchange(&g_hwWanted, visible ? 1 : 0);
+	const LONG wantHw = visible ? 1 : 0;
+	if (g_hwWanted != wantHw) InterlockedExchange(&g_hwWanted, wantHw);
 	if (!visible) return;
+	// Lazy-start hardware telemetry thread strictly after startup when the overlay/menu is actually shown
+	// (avoids calling LoadLibraryA("pdh.dll") under/during DllMain ASI loading).
+	if (!g_hwThreadStarted) {
+		g_hwThreadStarted = true;
+		HANDLE th = CreateThread(nullptr, 0, HwMonitorThread, nullptr, 0, nullptr);
+		if (th) CloseHandle(th);
+	}
 	// Wait until the game has rendered a few frames and the device/window are ready;
 	// drawing in Present on frame #1 with fps_overlay=1 can leave a black screen during init.
 	if (g_frames.count < 10 || !IsWindow(g_window) || IsIconic(g_window)) return;
@@ -655,10 +679,15 @@ static void OnFrameSafe(IDirect3DDevice9 *device)
 // One line in the SA-MP chat a few seconds after the chat exists. The chat takes cp1251 text.
 static void GreetInChat()
 {
-	// 3 s after SA-MP's "Connected to <server>", once per connection
+	// 3 s after SA-MP's "Connected to <server>", once per connection.
+	// Throttled to 1-2 Hz so steady-state frames execute zero VirtualQuery syscalls here.
 	static bool done;
 	static DWORD connectedAt;
+	static DWORD lastCheckAt;
 	if (!g_samp) return;
+	DWORD now = GetTickCount();
+	if (lastCheckAt && (now - lastCheckAt) < (done ? 1000u : 500u)) return;
+	lastCheckAt = now;
 	BYTE **net = (BYTE **)SampAt(S_NETGAME);
 	bool connected = net && IsReadableRange(net, sizeof(BYTE *)) && *net &&
 	                 IsReadableRange(*net + g_sl.netState, sizeof(int)) &&
@@ -669,7 +698,6 @@ static void GreetInChat()
 		return;
 	}
 	if (done) return;
-	DWORD now = GetTickCount();
 	if (!connectedAt) connectedAt = now;
 	if (now - connectedAt < 3000) return;
 	void **chatVar = (void **)SampAt(S_CHAT);
@@ -689,46 +717,90 @@ static void GreetInChat()
 	((void(__thiscall *)(void *, D3DCOLOR, const char *))addMessage)(chat, 0xFFFFFFFF, msg);
 }
 
-// ---------------------------------------------------------------- Present hooks
+// ---------------------------------------------------------------- Present hooks (100% main-thread)
 
 static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, const RECT *b, HWND w, const RGNDATA *r);
 static HRESULT __stdcall hkPresent(IDirect3DDevice9 *dev, const RECT *a, const RECT *b, HWND w, const RGNDATA *r);
 static HRESULT __stdcall hkReset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *pp);
 
+static HookedVt *FindVt(void **vt)
+{
+	for (int i = 0; i < g_vtCount; ++i)
+		if (g_vtTable[i].vt == vt) return &g_vtTable[i];
+	return nullptr;
+}
+
+static HookedVt *GetOrAddVt(void **vt)
+{
+	if (HookedVt *e = FindVt(vt)) return e;
+	if (g_vtCount >= kMaxHookedVts) return nullptr;
+	HookedVt &e = g_vtTable[g_vtCount++];
+	e = {};
+	e.vt = vt;
+	return &e;
+}
+
+static bool IsOurPresent(void *fn)
+{
+	return fn == (void *)hkPresentOuter || fn == (void *)hkPresent;
+}
+
+// Writes a 4-byte vtable slot cleanly on the main thread; skips VirtualProtect entirely when
+// the vtable lives on an already-writable heap page (e.g. Windows d3d9.dll CD3DHal inline vtable).
+static bool PatchVtableSlot(void **slot, void *val)
+{
+	if (!slot) return false;
+	MEMORY_BASIC_INFORMATION mbi = {};
+	if (!VirtualQuery(slot, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+		return false;
+	const bool writable = (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0;
+	if (writable) {
+		*slot = val;
+		return true;
+	}
+	DWORD old = 0;
+	if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) return false;
+	*slot = val;
+	VirtualProtect(slot, sizeof(void *), old, &old);
+	return true;
+}
+
 // Windows d3d9.dll keeps a writable copy of the device vtable inside CD3DHal (this+0x2F5C) and
 // overwrites it back to clean d3d9 functions on Reset() / mode switch / Alt-Tab. Re-applying the
-// vtable entries on Reset and before outer Present keeps hkPresent alive across every Reset.
+// vtable entries on the main thread keeps hkPresent alive across every Reset with zero races.
 static bool EnsureRealHooks(IDirect3DDevice9 *dev, bool singleHook, bool logRestore)
 {
-	void **vt = dev ? *(void ***)dev : nullptr;
+	void **vt = (dev && IsReadableRange(dev, sizeof(void *))) ? *(void ***)dev : nullptr;
 	if (!vt || !IsReadableRange(vt, (kVtPresent + 1) * sizeof(void *))) return false;
 	void *wantPresent = singleHook ? (void *)hkPresentOuter : (void *)hkPresent;
-	if (!singleHook && (vt == g_outerVt || vt[kVtPresent] == (void *)hkPresentOuter))
+	if (!singleHook && vt == g_outerVt)
 		return false;
 
-	Present_t &origPresent = singleHook ? oPresentOuter : oPresent;
+	HookedVt *entry = GetOrAddVt(vt);
+	if (!entry) return false;
+	if (!singleHook) entry->isReal = true;
+
 	bool restoredPresent = false;
 	if (vt[kVtPresent] != wantPresent) {
 		void *cur = vt[kVtPresent];
 		// On restore checks, only re-apply if d3d9.dll reset the vtable back to our saved original
-		// Present. Never stomp or re-wrap a third-party hook (which would cause vtable fighting,
-		// VirtualProtect thrashing on CD3DHal heap memory, or infinite hook recursion).
-		if (logRestore && origPresent && cur != (void *)origPresent)
+		// Present. Never stomp or re-wrap an active third-party hook (avoids vtable fighting / recursion).
+		if (logRestore && entry->origPresent && cur != (void *)entry->origPresent)
 			return false;
-		if (cur != (void *)hkPresent && cur != (void *)hkPresentOuter && (!logRestore || !origPresent))
-			origPresent = (Present_t)cur;
-		MemoryBarrier();
-		if (!PatchBytes((DWORD)&vt[kVtPresent], nullptr, &wantPresent, 4))
+		if (!IsOurPresent(cur) && (!logRestore || !entry->origPresent))
+			entry->origPresent = (Present_t)cur;
+		if (!entry->origPresent) return false;
+		if (!PatchVtableSlot(&vt[kVtPresent], wantPresent))
 			return false;
 		restoredPresent = true;
 	}
 	if (vt[kVtReset] != (void *)hkReset) {
 		void *cur = vt[kVtReset];
-		if (!logRestore || (oReset && cur == (void *)oReset)) {
-			if (cur != (void *)hkReset && (!logRestore || !oReset)) oReset = (Reset_t)cur;
-			MemoryBarrier();
-			void *hookReset = (void *)hkReset;
-			PatchBytes((DWORD)&vt[kVtReset], nullptr, &hookReset, 4);
+		if (!logRestore || (entry->origReset && cur == (void *)entry->origReset)) {
+			if (cur != (void *)hkReset && (!logRestore || !entry->origReset))
+				entry->origReset = (Reset_t)cur;
+			if (entry->origReset)
+				PatchVtableSlot(&vt[kVtReset], (void *)hkReset);
 		}
 	}
 	if (restoredPresent && logRestore)
@@ -739,26 +811,33 @@ static bool EnsureRealHooks(IDirect3DDevice9 *dev, bool singleHook, bool logRest
 static HRESULT __stdcall hkReset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *pp)
 {
 	RenderOnLostDevice();
-	Reset_t orig = oReset;
+	void **vt = (dev && IsReadableRange(dev, sizeof(void *))) ? *(void ***)dev : nullptr;
+	HookedVt *entry = vt ? FindVt(vt) : nullptr;
+	Reset_t orig = entry ? entry->origReset : nullptr;
 	if (!orig) return D3D_OK;
 	HRESULT hr = orig(dev, pp);
-	EnsureRealHooks(dev, g_singleHook, true);
+	if (dev == g_realDevice || (g_singleHook && dev == g_outerDevice))
+		EnsureRealHooks(dev, g_singleHook, true);
 	return hr;
 }
 
 static HRESULT __stdcall hkPresent(IDirect3DDevice9 *dev, const RECT *a, const RECT *b, HWND w, const RGNDATA *r)
 {
-	if (g_insideOuter) {
+	if (!dev) return D3D_OK;
+	void **vt = *(void ***)dev;
+	HookedVt *entry = vt ? FindVt(vt) : nullptr;
+	Present_t orig = entry ? entry->origPresent : nullptr;
+	if (g_presentDepth > 0) {
 		g_realSeen = true;
 		if (!g_frameDrawn) {
 			g_frameDrawn = true;
 			OnFrameSafe(dev);
 		}
-		return oPresent(dev, a, b, w, r);
+		return orig ? orig(dev, a, b, w, r) : D3D_OK;
 	}
 	OnFrameSafe(dev);
 	SpikePresentBegin();
-	HRESULT hr = oPresent(dev, a, b, w, r);
+	HRESULT hr = orig ? orig(dev, a, b, w, r) : D3D_OK;
 	SpikePresentEnd(g_openAnim > 0);
 	return hr;
 }
@@ -778,8 +857,8 @@ static IDirect3DDevice9 *ResolveRealDevice(IDirect3DDevice9 *outer)
 static void HookRealPresent(IDirect3DDevice9 *outer)
 {
 	IDirect3DDevice9 *real = ResolveRealDevice(outer);
-	void **vt = real ? *(void ***)real : nullptr;
-	if (!vt || vt == g_outerVt || vt[kVtPresent] == (void *)hkPresentOuter) {
+	void **vt = (real && IsReadableRange(real, sizeof(void *))) ? *(void ***)real : nullptr;
+	if (!vt || vt == g_outerVt) {
 		g_singleHook = true;
 		g_realDevice = real ? real : outer;
 		EnsureRealHooks(g_realDevice, true, false);
@@ -797,17 +876,47 @@ static void HookRealPresent(IDirect3DDevice9 *outer)
 
 static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, const RECT *b, HWND w, const RGNDATA *r)
 {
+	if (!dev) return D3D_OK;
+	void **vt = *(void ***)dev;
+	HookedVt *entry = vt ? FindVt(vt) : nullptr;
+	Present_t orig = entry ? entry->origPresent : nullptr;
+	if (!orig) return D3D_OK;
+
+	// Nested Present call (e.g. a newer outer proxy forwarding down into a previously-hooked proxy/device):
+	// forward cleanly through this device's own saved original without re-entering outer bookkeeping.
+	if (g_presentDepth > 0) {
+		if ((dev == g_realDevice || (entry && entry->isReal)) && !g_frameDrawn) {
+			g_realSeen = true;
+			g_frameDrawn = true;
+			OnFrameSafe(dev);
+		}
+		return orig(dev, a, b, w, r);
+	}
+
 	if (!g_realHooked) {
 		g_realHooked = true;
 		HookRealPresent(dev);
 	}
-	if (g_insideOuter) return oPresentOuter(dev, a, b, w, r);
 	if (!g_singleHook && g_realDevice) {
-		void **vt = *(void ***)g_realDevice;
-		if (vt && ((oPresent && vt[kVtPresent] == (void *)oPresent) || (oReset && vt[kVtReset] == (void *)oReset)))
-			EnsureRealHooks(g_realDevice, false, true);
+		// hkReset already restores real hooks immediately after Reset(); run the defensive
+		// VirtualQuery watchdog at 4 Hz (or immediately while in outer fallback) instead of per frame.
+		static DWORD s_lastRealCheckAt = 0;
+		DWORD now = GetTickCount();
+		if (g_useOuter || !s_lastRealCheckAt || (now - s_lastRealCheckAt) >= 250) {
+			s_lastRealCheckAt = now;
+			if (IsReadableRange(g_realDevice, sizeof(void *))) {
+				void **rvt = *(void ***)g_realDevice;
+				HookedVt *re = rvt ? FindVt(rvt) : nullptr;
+				if (re && rvt && IsReadableRange(rvt, (kVtPresent + 1) * sizeof(void *)) &&
+				    ((re->origPresent && rvt[kVtPresent] == (void *)re->origPresent) ||
+				     (re->origReset && rvt[kVtReset] == (void *)re->origReset))) {
+					EnsureRealHooks(g_realDevice, false, true);
+				}
+			}
+		}
 	}
-	g_insideOuter = true;
+
+	++g_presentDepth;
 	g_frameDrawn = false;
 	g_realSeen = false;
 	if (g_singleHook || g_useOuter) {
@@ -815,7 +924,7 @@ static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, co
 		OnFrameSafe(g_realDevice ? g_realDevice : dev);
 	}
 	SpikePresentBegin();
-	HRESULT hr = oPresentOuter(dev, a, b, w, r);
+	HRESULT hr = orig(dev, a, b, w, r);
 	SpikePresentEnd(g_openAnim > 0);
 	if (!g_singleHook) {
 		if (!g_realSeen) {
@@ -833,109 +942,129 @@ static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, co
 			Log("Menu: render path real device Present");
 		}
 	}
-	g_insideOuter = false;
+	--g_presentDepth;
 	return hr;
 }
 
-static DWORD WINAPI HookThread(LPVOID)
+// Runs strictly on the GTA main thread right before RwCameraShowRaster -> IDirect3DDevice9::Present.
+// Zero background threads, zero cross-thread VirtualProtect races, zero freed-vtable unhooking.
+static void PollDeviceOnMainThread()
 {
-	if (!IsGta10US() || !IsReadableRange((void *)kDevicePtr, sizeof(void *))) {
-		Log("Menu: gta_sa.exe is not 1.0 US - menu overlay skipped");
-		return 0;
-	}
-	IDirect3DDevice9 *dev = nullptr;
-	for (int i = 0; i < 3000 && !(dev = *(IDirect3DDevice9 **)kDevicePtr); i++) Sleep(100);
-	if (!dev) return 0;
-	Sleep(1000); // SA-MP / SAMPFUNCS put their proxies in when the device is created
-	dev = *(IDirect3DDevice9 **)kDevicePtr;
-	if (!dev || !IsReadableRange(dev, sizeof(void *))) return 0;
-	void **vt = *(void ***)dev;
-	if (!vt || !IsReadableRange(vt, (kVtPresent + 1) * sizeof(void *))) return 0;
-	g_outerDevice = dev;
-	g_outerVt = vt;
-	oPresentOuter = (Present_t)g_outerVt[kVtPresent];
-	if (!oPresentOuter) return 0;
-	MemoryBarrier();
-	void *hook = (void *)hkPresentOuter;
-	if (PatchBytes((DWORD)&g_outerVt[kVtPresent], nullptr, &hook, 4))
-		Log("Menu: Present hooked, key 0x%02X opens the menu", g_ui.key);
+	if (g_overlayFaulted) return;
+	IDirect3DDevice9 *curOuter = *(IDirect3DDevice9 **)kDevicePtr;
+	if (!curOuter) return;
 
-	// Lightweight watchdog: Windows d3d9.dll resets CD3DHal's writable vtable back to clean Present
-	// on Reset()/mode switches, and late-loading proxies (SA-MP/SAMPFUNCS/ENB) can swap kDevicePtr
-	// after our initial 1s delay. Re-attach automatically without disturbing chaining third-party hooks.
-	for (;;) {
-		Sleep(500);
-		if (g_overlayFaulted) return 0;
-		IDirect3DDevice9 *curOuter = *(IDirect3DDevice9 **)kDevicePtr;
-		if (!curOuter || !IsReadableRange(curOuter, sizeof(void *))) continue;
+	// Steady-state fast path: already-validated device & vtable with our Present installed (0 syscalls/frame)
+	if (curOuter == g_outerDevice) {
 		void **curVt = *(void ***)curOuter;
-		if (!curVt || !IsReadableRange(curVt, (kVtPresent + 1) * sizeof(void *))) continue;
+		if (curVt == g_outerVt && curVt[kVtPresent] == (void *)hkPresentOuter)
+			return;
+	}
 
-		void *curPresent = curVt[kVtPresent];
-		if (curOuter != g_outerDevice || curVt != g_outerVt) {
-			if (curPresent && curPresent != (void *)hkPresentOuter && curPresent != (void *)hkPresent) {
-				// CRITICAL: unhook the previous outer/real vtables BEFORE re-binding oPresentOuter
-				// to the new proxy device. Otherwise, when the new proxy's Present calls the old
-				// underlying device's Present, it would re-enter hkPresentOuter and call the NEW
-				// proxy's oPresentOuter with the OLD device's `this` pointer -> instant crash / stack overflow!
-				if (g_outerVt && IsReadableRange(g_outerVt, (kVtPresent + 1) * sizeof(void *))) {
-					if (g_outerVt[kVtPresent] == (void *)hkPresentOuter && oPresentOuter) {
-						void *origP = (void *)oPresentOuter;
-						PatchBytes((DWORD)&g_outerVt[kVtPresent], nullptr, &origP, 4);
-					}
-					if (g_outerVt[kVtReset] == (void *)hkReset && oReset) {
-						void *origR = (void *)oReset;
-						PatchBytes((DWORD)&g_outerVt[kVtReset], nullptr, &origR, 4);
-					}
-				}
-				if (g_realDevice && IsReadableRange(g_realDevice, sizeof(void *))) {
-					void **rvt = *(void ***)g_realDevice;
-					if (rvt && IsReadableRange(rvt, (kVtPresent + 1) * sizeof(void *))) {
-						if (rvt[kVtPresent] == (void *)hkPresent && oPresent) {
-							void *origP = (void *)oPresent;
-							PatchBytes((DWORD)&rvt[kVtPresent], nullptr, &origP, 4);
-						}
-						if (rvt[kVtReset] == (void *)hkReset && oReset) {
-							void *origR = (void *)oReset;
-							PatchBytes((DWORD)&rvt[kVtReset], nullptr, &origR, 4);
-						}
-					}
-				}
-				Sleep(20); // let any in-flight Present/Reset on the main thread finish with old pointers
-				g_outerDevice = curOuter;
-				g_outerVt = curVt;
-				oPresentOuter = (Present_t)curPresent;
-				oPresent = nullptr;
-				oReset = nullptr;
-				g_realHooked = false;
-				g_singleHook = false;
-				g_realDevice = nullptr;
-				g_useOuter = false;
-				MemoryBarrier();
-				if (PatchBytes((DWORD)&curVt[kVtPresent], nullptr, &hook, 4))
+	if (!IsReadableRange(curOuter, sizeof(void *))) return;
+
+	// Wait 1s and >=15 frames after the D3D9 device first appears so SA-MP / SAMPFUNCS / ENB / launcher
+	// proxies finish wrapping kDevicePtr before we hook its Present slot.
+	static DWORD s_devFirstTick = 0;
+	static uint32_t s_devFrames = 0;
+	if (!g_outerDevice) {
+		DWORD now = GetTickCount();
+		if (!s_devFirstTick) s_devFirstTick = now;
+		++s_devFrames;
+		if (s_devFrames < 15 || (now - s_devFirstTick) < 1000) return;
+	}
+
+	void **curVt = *(void ***)curOuter;
+	if (!curVt || !IsReadableRange(curVt, (kVtPresent + 1) * sizeof(void *))) return;
+	void *curPresent = curVt[kVtPresent];
+	if (!curPresent) return;
+
+	if (curOuter == g_outerDevice && curVt == g_outerVt && curPresent == (void *)hkPresentOuter)
+		return;
+
+	if (curOuter != g_outerDevice || curVt != g_outerVt) {
+		const bool firstHook = (g_outerDevice == nullptr);
+		HookedVt *entry = GetOrAddVt(curVt);
+		if (!entry) return;
+		if (!IsOurPresent(curPresent))
+			entry->origPresent = (Present_t)curPresent;
+		if (!entry->origPresent) return;
+
+		g_outerDevice = curOuter;
+		g_outerVt = curVt;
+		g_realHooked = false;
+		g_singleHook = false;
+		g_realDevice = nullptr;
+		g_useOuter = false;
+
+		if (curPresent != (void *)hkPresentOuter) {
+			if (PatchVtableSlot(&curVt[kVtPresent], (void *)hkPresentOuter)) {
+				if (firstHook)
+					Log("Menu: Present hooked, key 0x%02X opens the menu", g_ui.key);
+				else
 					Log("Menu: Present re-hooked after device/vtable change (dev %p, vt %p)", curOuter, curVt);
 			}
-			continue;
+		} else {
+			Log("Menu: Present re-bound on existing hooked vtable (dev %p, vt %p)", curOuter, curVt);
 		}
+		return;
+	}
 
-		if (curPresent == (void *)oPresentOuter) {
-			if (PatchBytes((DWORD)&curVt[kVtPresent], nullptr, &hook, 4))
-				Log("Menu: Present hook restored after vtable reset (vt %p)", curVt);
-			continue;
-		}
+	HookedVt *entry = FindVt(curVt);
+	if (entry && entry->origPresent && curPresent == (void *)entry->origPresent) {
+		if (PatchVtableSlot(&curVt[kVtPresent], (void *)hkPresentOuter))
+			Log("Menu: Present hook restored after vtable reset (vt %p)", curVt);
+		return;
+	}
 
-		if (curPresent && curPresent != (void *)hkPresentOuter && curPresent != (void *)hkPresent) {
-			DWORD last = g_lastFrameTick;
-			bool stalled = (last == 0) || (GetTickCount() - last >= 2000);
-			bool visible = !g_window || !IsIconic(g_window);
-			if (stalled && visible) {
-				oPresentOuter = (Present_t)curPresent;
-				MemoryBarrier();
-				if (PatchBytes((DWORD)&curVt[kVtPresent], nullptr, &hook, 4))
-					Log("Menu: Present re-hooked after stalled third-party hook (vt %p)", curVt);
-			}
+	if (!IsOurPresent(curPresent)) {
+		DWORD last = g_lastFrameTick;
+		bool stalled = (last == 0) || (GetTickCount() - last >= 2000);
+		bool visible = !g_window || !IsIconic(g_window);
+		if (stalled && visible && entry) {
+			entry->origPresent = (Present_t)curPresent;
+			if (PatchVtableSlot(&curVt[kVtPresent], (void *)hkPresentOuter))
+				Log("Menu: Present re-hooked after stalled third-party hook (vt %p)", curVt);
 		}
 	}
+}
+
+typedef void *(__cdecl *RwCameraShowRaster_t)(void *camera, void *dev, DWORD flags);
+static RwCameraShowRaster_t g_origShowRaster;
+static void *__cdecl hkRwCameraShowRaster(void *camera, void *dev, DWORD flags)
+{
+	PollDeviceOnMainThread();
+	return g_origShowRaster(camera, dev, flags);
+}
+
+typedef void *(__cdecl *RsCameraShowRaster_t)(void *camera);
+static RsCameraShowRaster_t g_origRsShowRaster;
+static void *__cdecl hkRsCameraShowRaster(void *camera)
+{
+	PollDeviceOnMainThread();
+	return g_origRsShowRaster(camera);
+}
+
+static bool HookMainThreadFrameSite()
+{
+	// Primary: psCameraShowRaster -> call RwCameraShowRaster (0x00745265 -> 0x007EE370).
+	// Runs strictly on the GTA main thread right before Present on every frame (gameplay, menus, loading, SA-MP).
+	// Chains cleanly over any existing E8 hook without touching function prologues.
+	auto tryHookCall = [](DWORD site, void *detour, void **origOut) -> bool {
+		BYTE *p = (BYTE *)(uintptr_t)site;
+		if (!IsReadableRange(p, 5) || p[0] != 0xE8) return false;
+		int32_t oldRel = 0;
+		memcpy(&oldRel, p + 1, 4);
+		void *target = p + 5 + oldRel;
+		if (!IsReadableRange(target, 4)) return false;
+		*origOut = target;
+		return RedirectCall(p, detour);
+	};
+	if (tryHookCall(0x00745265, (void *)hkRwCameraShowRaster, (void **)&g_origShowRaster))
+		return true;
+	if (tryHookCall(0x0053EC01, (void *)hkRsCameraShowRaster, (void **)&g_origRsShowRaster))
+		return true;
+	return false;
 }
 
 void SaveUiConfig()
@@ -968,6 +1097,8 @@ void MenuStart(const Ini &ini)
 	}
 	SpikeProfilerInit();
 	if (ini.Bool("SpikeProfiler", "enabled", false)) SpikeProfilerStart();
-	CloseHandle(CreateThread(nullptr, 0, HwMonitorThread, nullptr, 0, nullptr));
-	CloseHandle(CreateThread(nullptr, 0, HookThread, nullptr, 0, nullptr));
+	if (!IsGta10US() || !HookMainThreadFrameSite()) {
+		Log("Menu: gta_sa.exe is not 1.0 US or frame site mismatch - menu overlay skipped");
+		return;
+	}
 }

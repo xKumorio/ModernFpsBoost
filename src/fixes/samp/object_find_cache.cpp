@@ -53,10 +53,11 @@ static bool Apply(BYTE *)
 {
 	BYTE *find = SampAt(S_OBJPOOL_FIND);
 	const int n = sizeof(kObjFindSites) / sizeof(kObjFindSites[0]);
-	BYTE *addrs[n];
-	const void *data[n];
-	size_t sizes[n];
+	BYTE *addrs[n + 1];
+	const void *data[n + 1];
+	size_t sizes[n + 1];
 	int32_t rel[n];
+	BYTE entryJmp[5];
 	int np = 0;
 	for (int k = 0; k < n; k++) {
 		BYTE *site = SampAt(kObjFindSites[k]);
@@ -67,8 +68,24 @@ static bool Apply(BYTE *)
 		sizes[np] = 4;
 		np++;
 	}
-	if ((g_fixObjectFindCache.active = np && PatchMainThread(addrs, data, sizes, np))) Log("ObjectFindCache: %d/%d CObjectPool::Find calls cached", np, n);
-	else Log("ObjectFindCache: no original CObjectPool::Find calls - skipped");
+	// Also detour CObjectPool::Find entry directly when prologue matches verified SA-MP bytes,
+	// so external callers (vorbisFile.dll / Arizona ASI plugins) benefit from the O(1) cache too.
+	static const BYTE kFindPrologue[5] = { 0x53, 0x56, 0x57, 0x8B, 0x39 }; // push ebx; push esi; push edi; mov edi, [ecx]
+	bool hookedEntry = false;
+	if (find && SafeMemMatch(find, kFindPrologue, sizeof(kFindPrologue))) {
+		entryJmp[0] = 0xE9;
+		*(int32_t *)(entryJmp + 1) = Rel32(find, hkObjFind);
+		addrs[np] = find;
+		data[np] = entryJmp;
+		sizes[np] = 5;
+		np++;
+		hookedEntry = true;
+	}
+	if ((g_fixObjectFindCache.active = np && PatchMainThread(addrs, data, sizes, np)))
+		Log("ObjectFindCache: %d/%d CObjectPool::Find calls%s cached",
+		    hookedEntry ? np - 1 : np, n, hookedEntry ? " + entry" : "");
+	else
+		Log("ObjectFindCache: no original CObjectPool::Find calls - skipped");
 	return true;
 }
 

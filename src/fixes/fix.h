@@ -31,6 +31,7 @@ struct Fix {
 	bool defaultOn = true;                  // enabled when the ini has no value
 	void (*load)(const Ini &) = nullptr;    // reads the section's settings; only for enabled fixes
 	bool gta = false;                       // atStart patches gta_sa.exe: only with 1.0 US
+	bool arizonaOnly = false;               // active and visible in UI only on Arizona RP launcher builds
 	void (*atStart)() = nullptr;            // in DllMain, before the game initializes
 	bool (*atSamp)(BYTE *samp) = nullptr;   // once samp.dll 0.3.7 R1 is loaded; false = not ready yet, retried every 250 ms
 	void (*report)(std::string &out, double secs) = nullptr; // stats lines, counters reset

@@ -14,6 +14,8 @@ static Fix *const kFixes[] = {
 	&g_fixDrawDistance,
 	&g_fixStreamBudget,
 	&g_fixModelNameLookup,
+	&g_fixTxdNameLookup,
+	&g_fixDebugTimerOff,
 	&g_fixSampModelWait,
 	&g_fixMatrixSSE,
 	&g_fixCMatrixSSE,
@@ -64,6 +66,11 @@ static Fix *const kFixes[] = {
 	&g_fixSampObjectCull,
 	&g_fixAudioSleepFix,
 	&g_fixSkyboxLogOff,
+	&g_fixArizonaSjljTlsFast,
+	&g_fixArizonaModuleHandleCache,
+	&g_fixArizonaFileAttrCache,
+	&g_fixArizonaChatLosCache,
+	&g_fixArizonaCefPedCache,
 	&g_fixLuaProfiler,
 	&g_fixSampProfiler,
 	&g_fixTextCache,
@@ -132,7 +139,14 @@ static void RunTickGuard(const char *name, void (*fn)(), bool &failed)
 
 void FixesLoad(const Ini &ini)
 {
+	const bool arizona = IsArizonaLauncher();
 	for (Fix *f : kFixes) {
+		if (f->arizonaOnly && !arizona) {
+			f->enabled = false;
+			f->active = false;
+			f->attached = true;
+			continue;
+		}
 		f->enabled = ini.Bool(f->section, "enabled", f->defaultOn);
 		if (f->enabled && f->load) RunFixLoad(f, ini);
 	}
@@ -141,9 +155,11 @@ void FixesLoad(const Ini &ini)
 void FixesStart()
 {
 	const bool gta = IsGta10US();
+	const bool arizona = IsArizonaLauncher();
 	bool skipped = false;
 	for (Fix *f : kFixes) {
 		if (!f->enabled || !f->atStart) continue;
+		if (f->arizonaOnly && !arizona) continue;
 		if (f->gta && !gta) {
 			skipped = true;
 			continue;
@@ -155,16 +171,19 @@ void FixesStart()
 
 bool FixesNeedSamp()
 {
+	const bool arizona = IsArizonaLauncher();
 	for (Fix *f : kFixes)
-		if (f->enabled && f->atSamp) return true;
+		if (f->enabled && f->atSamp && (!f->arizonaOnly || arizona)) return true;
 	return false;
 }
 
 bool FixesAttachSamp(BYTE *samp)
 {
+	const bool arizona = IsArizonaLauncher();
 	bool all = true;
 	for (Fix *f : kFixes) {
 		if (!f->enabled || !f->atSamp || f->attached) continue;
+		if (f->arizonaOnly && !arizona) { f->attached = true; continue; }
 		f->attached = RunFixAttachSamp(f, samp);
 		all &= f->attached;
 	}
@@ -173,8 +192,9 @@ bool FixesAttachSamp(BYTE *samp)
 
 void FixesReport(std::string &out, double secs)
 {
+	const bool arizona = IsArizonaLauncher();
 	for (Fix *f : kFixes)
-		if (f->enabled && f->report) RunFixReport(f, out, secs);
+		if (f->enabled && f->report && (!f->arizonaOnly || arizona)) RunFixReport(f, out, secs);
 }
 
 Fix *const *FixList(int &count)
@@ -196,10 +216,15 @@ void FixesTickStats()
 	if (now - g_statsAt < 1000) return;
 	double secs = (now - g_statsAt) / 1000.0;
 	g_statsAt = now;
-	static bool sfFail, spFail, sbFail;
+	static bool sfFail, spFail, sbFail, azSjljFail, azLosFail, azCefPedFail;
 	RunTickGuard("SampfuncsDrawFast", SampfuncsDrawFastTick, sfFail);
 	RunTickGuard("SilentPatchObjectFix", SilentPatchObjectFixTick, spFail);
 	RunTickGuard("SampStateBlockFix", SampStateBlockFixTick, sbFail);
+	if (IsArizonaLauncher()) {
+		RunTickGuard("ArizonaSjljTlsFast", ArizonaSjljTlsFastTick, azSjljFail);
+		RunTickGuard("ArizonaChatLosCache", ArizonaChatLosCacheTick, azLosFail);
+		RunTickGuard("ArizonaCefPedCache", ArizonaCefPedCacheTick, azCefPedFail);
+	}
 	g_stats.clear();
 	FixesReport(g_stats, secs);
 }

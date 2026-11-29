@@ -347,29 +347,120 @@ static bool __cdecl hkProcessSphereTriangle(const ColSphere *sphere, const Compr
 	return true;
 }
 
+static bool IsOrigColTrampoline(const BYTE *tramp, DWORD target, const BYTE *expect, size_t expectLen, DWORD altTarget)
+{
+	if (!tramp) return false;
+	if (altTarget && (DWORD)tramp == altTarget) return true;
+
+	MEMORY_BASIC_INFORMATION mbi{};
+	if (!VirtualQuery(tramp, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || !IsExecutableReadableProtect(mbi.Protect))
+		return false;
+	const uintptr_t regEnd = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+	const size_t avail = regEnd > (uintptr_t)tramp ? (size_t)(regEnd - (uintptr_t)tramp) : 0;
+	if (avail < 6) return false;
+
+	const size_t scanMax = avail < 24 ? avail : 24;
+	if (altTarget) {
+		for (size_t j = 0; j + 5 <= scanMax; ++j) {
+			if (tramp[j] == 0xE9) {
+				int32_t rel = 0;
+				memcpy(&rel, tramp + j + 1, 4);
+				const DWORD dest = (DWORD)(tramp + j + 5) + (DWORD)rel;
+				if (dest == altTarget || (dest >= target + 5 && dest <= target + 16))
+					return true;
+			}
+			if (j + 6 <= scanMax && tramp[j] == 0x68 && tramp[j + 5] == 0xC3) {
+				DWORD imm = 0;
+				memcpy(&imm, tramp + j + 1, 4);
+				if (imm == altTarget || (imm >= target + 5 && imm <= target + 16))
+					return true;
+			}
+		}
+		return false;
+	}
+
+	const size_t prefix = expectLen >= 5 ? 5 : expectLen;
+	if (avail < prefix || memcmp(tramp, expect, prefix) != 0)
+		return false;
+	for (size_t j = prefix; j + 5 <= scanMax; ++j) {
+		if (tramp[j] == 0xE9) {
+			int32_t rel = 0;
+			memcpy(&rel, tramp + j + 1, 4);
+			const DWORD dest = (DWORD)(tramp + j + 5) + (DWORD)rel;
+			if (dest >= target + 5 && dest <= target + 20)
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool TryHookColFn(DWORD target, const BYTE *expect, size_t expectLen, DWORD altTarget, const void *hkFunc, bool &chained)
+{
+	chained = false;
+	if (SafeMemMatch((void *)target, expect, expectLen)) {
+		BYTE jmp[5] = { 0xE9 };
+		*(int32_t *)(jmp + 1) = Rel32((BYTE *)target, hkFunc);
+		return PatchBytes(target, nullptr, jmp, 5);
+	}
+
+	// If another module (e.g. Arizona vorbisFile.dll) already installed an E9 wrapper at target,
+	// follow the wrapper and chain into its tail `jmp dword ptr [origSlot]` if it points to the
+	// verified original trampoline. Keeps third-party pre-checks 100% intact while running SSE2 math.
+	const BYTE *cur = (const BYTE *)target;
+	if (!IsReadableRange(cur, 5) || cur[0] != 0xE9) return false;
+	for (int hop = 0; hop < 2 && IsReadableRange(cur, 5) && cur[0] == 0xE9; ++hop) {
+		int32_t rel = 0;
+		memcpy(&rel, cur + 1, 4);
+		cur = cur + 5 + rel;
+	}
+
+	MEMORY_BASIC_INFORMATION mbi{};
+	if (!VirtualQuery(cur, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || !IsExecutableReadableProtect(mbi.Protect))
+		return false;
+	const uintptr_t regEnd = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+	const size_t avail = regEnd > (uintptr_t)cur ? (size_t)(regEnd - (uintptr_t)cur) : 0;
+	const size_t scanMax = avail < 0x180 ? avail : 0x180;
+	for (size_t i = 0; i + 6 <= scanMax; ++i) {
+		if (cur[i] != 0xFF || cur[i + 1] != 0x25) continue;
+		DWORD slotAddr = 0;
+		memcpy(&slotAddr, cur + i + 2, 4);
+		if (slotAddr < 0x10000 || !IsReadableRange((void *)slotAddr, 4)) continue;
+		const BYTE *tramp = *(const BYTE *const *)slotAddr;
+		if (!IsOrigColTrampoline(tramp, target, expect, expectLen, altTarget)) continue;
+		const void *newTarget = hkFunc;
+		if (PatchBytes(slotAddr, &tramp, &newTarget, 4)) {
+			chained = true;
+			return true;
+		}
+	}
+	return false;
+}
+
 static void Apply()
 {
 	static const BYTE expectLine[]    = { 0x83, 0xEC, 0x44, 0x8B, 0x4C, 0x24, 0x54, 0x0F, 0xBF, 0x01 };
 	static const BYTE expectSphere[]  = { 0x90, 0xE9, 0xD1, 0xAE, 0xFE, 0xFF };
 	static const BYTE expectProcSph[] = { 0x81, 0xEC, 0x38, 0x01, 0x00, 0x00, 0x8B, 0x84, 0x24, 0x48, 0x01, 0x00, 0x00 };
-	int done = 0;
-	if (!memcmp((void *)kProcessLineTri, expectLine, sizeof(expectLine))) {
-		BYTE jmp[5] = { 0xE9 };
-		*(int32_t *)(jmp + 1) = Rel32((BYTE *)kProcessLineTri, hkProcessLineTriangle);
-		if (PatchBytes(kProcessLineTri, nullptr, jmp, 5)) done++;
+	static const DWORD kTestSphereAlt = 0x00401487; // jmp target of vanilla 0x4165B1
+	int done = 0, chained = 0;
+	bool ch = false;
+	if (TryHookColFn(kProcessLineTri, expectLine, sizeof(expectLine), 0, (const void *)hkProcessLineTriangle, ch)) {
+		done++;
+		if (ch) chained++;
 	}
-	if (!memcmp((void *)kTestSphereTri, expectSphere, sizeof(expectSphere))) {
-		BYTE jmp[5] = { 0xE9 };
-		*(int32_t *)(jmp + 1) = Rel32((BYTE *)kTestSphereTri, hkTestSphereTriangle);
-		if (PatchBytes(kTestSphereTri, nullptr, jmp, 5)) done++;
+	if (TryHookColFn(kTestSphereTri, expectSphere, sizeof(expectSphere), kTestSphereAlt, (const void *)hkTestSphereTriangle, ch)) {
+		done++;
+		if (ch) chained++;
 	}
-	if (!memcmp((void *)kProcessSphereTri, expectProcSph, sizeof(expectProcSph))) {
-		BYTE jmp[5] = { 0xE9 };
-		*(int32_t *)(jmp + 1) = Rel32((BYTE *)kProcessSphereTri, hkProcessSphereTriangle);
-		if (PatchBytes(kProcessSphereTri, nullptr, jmp, 5)) done++;
+	if (TryHookColFn(kProcessSphereTri, expectProcSph, sizeof(expectProcSph), 0, (const void *)hkProcessSphereTriangle, ch)) {
+		done++;
+		if (ch) chained++;
 	}
 	g_fixColTriSSE.active = done > 0;
-	Log("ColTriSSE: %d/3 (ProcessLineTriangle + TestSphereTriangle + ProcessSphereTriangle on SSE2)", done);
+	if (chained)
+		Log("ColTriSSE: %d/3 (chained=%d; ProcessLineTriangle + TestSphereTriangle + ProcessSphereTriangle on SSE2)", done, chained);
+	else
+		Log("ColTriSSE: %d/3 (ProcessLineTriangle + TestSphereTriangle + ProcessSphereTriangle on SSE2)", done);
 }
 
 Fix g_fixColTriSSE = {

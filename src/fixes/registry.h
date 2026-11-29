@@ -15,6 +15,8 @@ extern Fix g_fixVehicleLod;
 extern Fix g_fixDrawDistance;
 extern Fix g_fixStreamBudget;
 extern Fix g_fixModelNameLookup;
+extern Fix g_fixTxdNameLookup;
+extern Fix g_fixDebugTimerOff;
 extern Fix g_fixSampModelWait;
 extern Fix g_fixMatrixSSE;
 extern Fix g_fixCMatrixSSE;
@@ -70,9 +72,18 @@ extern Fix g_fixAsiMemProtectCache;
 extern Fix g_fixSilentPatchObjectFix;
 extern Fix g_fixAudioSleepFix;
 extern Fix g_fixSkyboxLogOff;
+// Arizona RP launcher only (hidden & inactive on non-Arizona builds)
+extern Fix g_fixArizonaSjljTlsFast;
+extern Fix g_fixArizonaModuleHandleCache;
+extern Fix g_fixArizonaFileAttrCache;
+extern Fix g_fixArizonaChatLosCache;
+extern Fix g_fixArizonaCefPedCache;
 void SampfuncsDrawFastTick();
 void SilentPatchObjectFixTick();
 void SampStateBlockFixTick();
+void ArizonaSjljTlsFastTick();
+void ArizonaChatLosCacheTick();
+void ArizonaCefPedCacheTick();
 
 // profilers
 extern Fix g_fixLuaProfiler;

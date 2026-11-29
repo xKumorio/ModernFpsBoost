@@ -30,13 +30,15 @@
   * Коллизии лучей, сфер, треугольников, боксов и отрезков на SSE2 (`ColTriSSE`, `ColBoxSSE`, `ColLinesSSE`, `ColPlaneCache`)
   * Матрицы RenderWare и `CMatrix`, фрустум камеры, скиннинг и скелетная анимация на SSE2 (`MatrixSSE`, `CMatrixSSE`, `FrustumSSE`, `AnimMathSSE`, `AnimBlendSSE`, `FrameSyncFast`, `SkinMatrixSSE`)
   * Математика частиц `Fx_c`, `atan2`, `floor/ceil` (SSE4.1), `(int)float` (SSE3), `stricmp` (`FxParticlesSSE`, `FastAtan2SSE`, `FloorSSE4`, `FtolSSE3`, `FastStricmpSSE`)
-  * Отключение программного CPU-occlusion 2004 года (`OcclusionOff`), расширенный пул ОЗУ стриминга до 3.5 ГБ с авто-проверкой LAA (`StreamMemBoost`), бюджет распаковки (`StreamBudget`), быстрый поиск моделей (`ModelNameLookup`)
+  * Отключение программного CPU-occlusion 2004 года (`OcclusionOff`), расширенный пул ОЗУ стриминга до 3.5 ГБ с авто-проверкой LAA (`StreamMemBoost`), бюджет распаковки (`StreamBudget`), O(1) поиск моделей и TXD с поддержкой FLA (`ModelNameLookup`, `TxdNameLookup`), отключение отладочных QPC-таймеров Rockstar (`DebugTimerOff`)
   * Умный опрос очереди сообщений Windows с мгновенным пробуждением по `GetInputState` (`MessagePumpFix`), троттлинг `SetCursorPos` (`CursorCenterFix`), батчинг радара (`RadarBatch`), кеш отражений машин (`EnvMapCache`), LOD машин и дальность прорисовки (`VehicleLod`, `DrawDistance`, `PedDrawDistance`)
 * **SA-MP (все 6 версий: 0.3.7 R1–R5 и 0.3.DL-R1):**
   * Кеширование текста `ID3DXFont::DrawText` и шрифтов материалов (`TextCache`, `MaterialFontCache`)
   * Батчинг полосок HP/брони в один вызов `DrawPrimitiveUP` (`HealthBarBatch`), лёгкий StateBlock вместо `D3DSBT_ALL` (`SampStateBlockFix`), ленивый `Begin/End` тегов (`PlayerTagState`)
   * Быстрый `CObjectPool::DrawLast` без обнуления 8 КБ и пузырьковой сортировки (`ObjectDrawLastFast`), SSE2-проверка 3D-текста на объектах (`ObjectMatTextFast`), отсечение объектов и ганг-зон вне экрана (`SampObjectCull`, `GangZoneCull`)
   * Кеш проверки видимости ников (`NametagLOSCache`), кеш поиска объектов и аксессуаров (`ObjectFindCache`, `AccessoryFindCache`), кеш `VirtualProtect` (`UnprotectCache`), кеш опроса F1/F5/F10 (`SampKeyPollCache`), снятие фризов `Sleep(1)` при загрузке моделей (`SampModelWait`)
+* **Arizona RP (автоматически активируются и отображаются во вкладке «Arizona» только на лаунчере Arizona):**
+  * Ускорение MinGW SJLJ TLS без спинлоков (`ArizonaSjljTlsFast`), кеш `GetModuleHandleA` (`ArizonaModuleHandleCache`), кеш `GetFileAttributesA` (`ArizonaFileAttrCache`), кеш видимости 3D-текстов и ников в `_chat.asi` (`ArizonaChatLosCache`), O(1)-кеш `libPED::findPed` в `libcef.asi` (`ArizonaCefPedCache`) — всё универсально по сигнатурам/экспортам без привязки к оффсетам.
 * **Совместимость со сторонними модами:**
   * Ускорение прослойки `SAMPFUNCS` (`SampfuncsDrawFast`), убран мёртвый цикл `CObject::Render` в `SilentPatchSA` (`SilentPatchObjectFix`), кеш `VirtualProtect` для `MoonLoader` и ASI-плагинов (`LuaMemProtectCache`, `AsiMemProtectCache`), фикс `Sleep(1)` в BASS (`AudioSleepFix`), отключение лога `RealSkybox` (`SkyboxLogOff`).
 

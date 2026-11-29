@@ -76,6 +76,9 @@ static bool Apply(BYTE *)
 		"FramerateVigilante.SA.asi",
 		"SAMPFUNCS.asi",
 		"crashes.asi",
+		"core.asi",
+		"arizona.asi",
+		"_chat.asi",
 	};
 	int hooked = 0;
 	for (const char *name : mods) {

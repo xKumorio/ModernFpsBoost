@@ -62,6 +62,41 @@ static const FixEn kFixEn[] = {
 		"This RealSkybox build continuously writes debug numbers to RealSkybox.SA.log (170,000+ lines) on the game thread, occasionally blocking for tens of milliseconds on disk I/O.\n\nFile logging inside RealSkybox is disabled. Sky rendering is untouched.",
 	},
 	{
+		"ArizonaSjljTlsFast",
+		"Arizona MinGW SJLJ TLS fast path",
+		"-25-32% frame",
+		"Eliminates winpthreads spinlocks and 9 WinAPI calls per C++ function in vorbisFile.dll, crashlog.dll, and AZVoice.asi.",
+		"Arizona launcher libraries (vorbisFile.dll, crashlog.dll, AZVoice.asi) are built with 32-bit MinGW SJLJ exceptions on top of winpthreads. Nearly every C++ function entry/exit calls pthread_getspecific/setspecific 3 times: 6 atomic LOCK XCHG spinlocks, 3x GetLastError, 3x TlsGetValue, and 3x SetLastError (~30% of CPU in crowds).\n\nPattern-scans libgcc SJLJ + winpthreads (zero hardcoded offsets) and routes the SJLJ context through a dedicated native Windows TEB TLS slot (1 lock-free instruction). 100% identical C++ exception semantics, thread safety, and LastError preservation.",
+	},
+	{
+		"ArizonaModuleHandleCache",
+		"Arizona DLL handle cache",
+		"-8-10% frame",
+		"Caches repeated per-frame GetModuleHandleA lookups on the main thread, eliminating LdrGetDllHandle overhead.",
+		"On Arizona launcher builds, PRE_INPUT calls GetModuleHandleA hundreds of times per frame on the same loaded DLLs, spending ~9.8% of total CPU in ANSI->Unicode conversion and ntdll!LdrGetDllHandle.\n\nInstalls an atomic hotpatch on GetModuleHandleA (main thread only) with instant PEB fast path for NULL, 2-hit promotion, and a short TTL (default 500 ms).",
+	},
+	{
+		"ArizonaFileAttrCache",
+		"Arizona file attribute cache",
+		"-5-6% frame",
+		"Caches repeated per-frame GetFileAttributesA calls on the main thread, removing hundreds of kernel transitions.",
+		"On Arizona launcher builds, PRE_INPUT polls GetFileAttributesA on the same static paths every frame, spending ~6% of total frame CPU in ANSI->Unicode conversion and ntdll!NtQueryAttributesFile.\n\nInstalls an atomic hotpatch on GetFileAttributesA (main thread only) with 2-hit promotion: one-shot checks and file writes always hit the OS directly, while repeated per-frame polls of unchanged paths are served from cache for ttl_ms (default 500 ms).",
+	},
+	{
+		"ArizonaChatLosCache",
+		"Arizona 3D-text & nametag LOS cache",
+		"-2-4% frame",
+		"Caches line-of-sight rays for custom 3D text labels and nametags inside Arizona's _chat.asi.",
+		"On Arizona, _chat.asi renders custom 3D text labels (market stalls, signs) and player nametags outside standard SA-MP, bypassing NametagLOSCache and firing CWorld::GetIsLineOfSightClear rays across the map every frame.\n\nPattern-scans _chat.asi's 0x56A490 thunk (zero hardcoded offsets) and caches results for cache_ms while camera and target stay in the same 0.5 m cell.",
+	},
+	{
+		"ArizonaCefPedCache",
+		"Arizona CEF ped lookup cache",
+		"-0.5-1% frame",
+		"Caches libPED::findPed inside libcef.asi with live O(1) verification via findPedFromId instead of scanning 1000 slots.",
+		"On Arizona launcher builds, libcef.asi calls its exported libPED::findPed(CPed*) every frame during 2D HUD and nametag rendering, running a 1000-slot linear loop with a virtual std::function call per slot.\n\nHooks libPED::findPed by export name (zero hardcoded offsets) and serves positive hits with live O(1) verification via libPED::findPedFromId (never stale), plus short negative caching for NPCs and non-CEF peds.",
+	},
+	{
 		"AnimBlendSSE",
 		"Ped animation blending on SSE2",
 		"-1-1.5% frame",
@@ -453,6 +488,20 @@ static const FixEn kFixEn[] = {
 		"Measures frame time of ~45 samp.dll functions, GTA frame stages, and entity vtable calls.",
 		"Hooks entry/exit of ~45 SA-MP functions and GTA frame stages. Profiling itself costs ~6% frame time: turn off after measuring.",
 	},
+	{
+		"TxdNameLookup",
+		"TXD slot lookup by name (O(1))",
+		"faster streaming & FLA",
+		"TXD archive slots are found in a dynamic hash table instead of linearly scanning the entire TXD pool.",
+		"CTxdStore::FindTxdSlot linearly walks the entire TXD pool on every lookup. On stock GTA that is 5,000 slots; with limit adjusters (FLA / large modpacks) it grows to tens of thousands of slots, causing CPU spikes during streaming.\n\nA dynamic hash table scales to any pool size and verifies the live slot and hash on every hit. Bit-identical results.",
+	},
+	{
+		"DebugTimerOff",
+		"Disable leftover ped AI debug timers",
+		"-1-4% frame in crowds",
+		"Removes Rockstar's leftover developer QPC profiler inside ped AI (called tens of thousands of times per second).",
+		"Retail gta_sa.exe 1.0 US still calls an internal developer profiler (0x53D050 / 0x53D070 -> QueryPerformanceCounter) 6-8 times per ped every frame inside CPedIntelligence::Process, ProcessAfterPreRender, and CWorld::Process, writing into unused debug counters.\n\nIn crowds of players and NPCs this wastes tens of thousands of timer calls per second. Both functions are replaced with an immediate ret 4. Game behavior and physics are unchanged.",
+	},
 };
 
 static const ParamEn kParamEn[] = {
@@ -469,6 +518,9 @@ static const ParamEn kParamEn[] = {
 	{ "StreamMemBoost", "memory_mb", "Streaming RAM, MB" },
 	{ "VehicleLod", "lod_m", "Detailed within, m" },
 	{ "NametagLOSCache", "cache_ms", "Cache duration, ms" },
+	{ "ArizonaModuleHandleCache", "ttl_ms", "Cache duration, ms" },
+	{ "ArizonaFileAttrCache", "ttl_ms", "Cache duration, ms" },
+	{ "ArizonaChatLosCache", "cache_ms", "Cache duration, ms" },
 	{ "ObjectSkip", "skip_ms", "Max skip, ms" },
 	{ "SampKeyPollCache", "interval_ms", "Interval, ms" },
 	{ "TextCache", "check_every", "Verify every Nth" },
