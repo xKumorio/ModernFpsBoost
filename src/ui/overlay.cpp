@@ -48,7 +48,12 @@ typedef HRESULT(__stdcall *Present_t)(IDirect3DDevice9 *, const RECT *, const RE
 struct HookedVt {
 	void     **vt;
 	Present_t  origPresent;
+	Present_t  baseOrigPresent;     // first clean Present seen on this vtable (never overwritten by 3rd-party re-hook)
+	Present_t  knownChainedPresent; // 3rd-party Present hook that already proved it chains into hkPresentOuter
 	Reset_t    origReset;
+	uint32_t   lastPresentCalls;    // incremented inside hkPresentOuter
+	uint32_t   lastSeenCalls;       // snapshot observed by PollDeviceOnMainThread
+	uint32_t   missedShowRaster;    // consecutive visible frames without hkPresentOuter
 	bool       isReal;
 };
 static constexpr int kMaxHookedVts = 32;
@@ -209,14 +214,20 @@ static void NotifyDeviceLost()
 
 static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
-	if (m == WM_ACTIVATEAPP && wp == FALSE) {
-		if (GetCurrentThreadId() == g_mainThread)
-			NotifyDeviceLost();
-		if (g_imgui)
-			ImGui::GetIO().ClearInputKeys();
+	if (m == WM_ACTIVATEAPP) {
+		if (g_outerEntry) g_outerEntry->missedShowRaster = 0;
+		if (wp == FALSE) {
+			if (GetCurrentThreadId() == g_mainThread)
+				NotifyDeviceLost();
+			if (g_imgui)
+				ImGui::GetIO().ClearInputKeys();
+		}
 	} else if ((m == WM_SIZE && wp == SIZE_MINIMIZED) || m == WM_DISPLAYCHANGE) {
+		if (g_outerEntry) g_outerEntry->missedShowRaster = 0;
 		if (GetCurrentThreadId() == g_mainThread)
 			NotifyDeviceLost();
+	} else if (m == WM_SIZE) {
+		if (g_outerEntry) g_outerEntry->missedShowRaster = 0;
 	}
 	if (g_open && !g_sampCursor && m == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
 		SetCursor(nullptr); // ImGui draws the cursor in singleplayer; avoid a duplicate OS cursor
@@ -820,8 +831,10 @@ static bool EnsureRealHooks(IDirect3DDevice9 *dev, bool singleHook, bool logRest
 		// Present. Never stomp or re-wrap an active third-party hook (avoids vtable fighting / recursion).
 		if (logRestore && entry->origPresent && cur != (void *)entry->origPresent)
 			return false;
-		if (!IsOurPresent(cur) && (!logRestore || !entry->origPresent))
+		if (!IsOurPresent(cur) && (!logRestore || !entry->origPresent)) {
 			entry->origPresent = (Present_t)cur;
+			if (!entry->baseOrigPresent) entry->baseOrigPresent = entry->origPresent;
+		}
 		if (!entry->origPresent) return false;
 		if (!PatchVtableSlot(&vt[kVtPresent], wantPresent))
 			return false;
@@ -933,13 +946,31 @@ static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, co
 
 	// Nested Present call (e.g. a newer outer proxy forwarding down into a previously-hooked proxy/device):
 	// forward cleanly through this device's own saved original without re-entering outer bookkeeping.
+	// If we re-entered the SAME outer vtable (a third-party hook looped back into hkPresentOuter), break
+	// the cycle immediately by restoring and calling baseOrigPresent so Present is never swallowed!
 	if (g_presentDepth > 0) {
+		if (entry && entry == g_outerEntry) {
+			Present_t base = entry->baseOrigPresent;
+			if (base && base != orig) {
+				entry->origPresent = base;
+				Log("Menu: broke Present recursion loop on vt %p (restored base original)", vt);
+				return base(dev, a, b, w, r);
+			}
+			return D3D_OK;
+		}
 		if ((dev == g_realDevice || (entry && entry->isReal)) && !g_frameDrawn) {
 			g_realSeen = true;
 			g_frameDrawn = true;
 			OnFrameSafe(dev);
 		}
 		return orig(dev, a, b, w, r);
+	}
+
+	if (entry) {
+		++entry->lastPresentCalls;
+		void *slotFn = vt[kVtPresent];
+		if (slotFn && !IsOurPresent(slotFn))
+			entry->knownChainedPresent = (Present_t)slotFn;
 	}
 
 	if (!g_realHooked) {
@@ -1054,9 +1085,13 @@ static void PollDeviceOnMainThread()
 		const bool firstHook = (g_outerDevice == nullptr);
 		HookedVt *entry = GetOrAddVt(curVt);
 		if (!entry) return;
-		if (!entry->origPresent && !IsOurPresent(curPresent))
+		if (!entry->origPresent && !IsOurPresent(curPresent)) {
 			entry->origPresent = (Present_t)curPresent;
+			if (!entry->baseOrigPresent) entry->baseOrigPresent = entry->origPresent;
+		}
 		if (!entry->origPresent) return;
+		entry->lastSeenCalls = entry->lastPresentCalls;
+		entry->missedShowRaster = 0;
 		if (!entry->origReset && curReset && curReset != (void *)hkReset)
 			entry->origReset = (Reset_t)curReset;
 
@@ -1098,14 +1133,33 @@ static void PollDeviceOnMainThread()
 		return;
 	}
 
-	if (!IsOurPresent(curPresent)) {
-		DWORD last = g_lastFrameTick;
-		bool stalled = (last == 0) || (GetTickCount() - last >= 2000);
-		bool visible = !g_window || !IsIconic(g_window);
-		if (stalled && visible && entry) {
+	if (!IsOurPresent(curPresent) && entry) {
+		// If a third-party hook (MoonLoader/ImGui/CEF/SAMPFUNCS/OBS) wrapped our hkPresentOuter,
+		// NEVER overwrite entry->origPresent with it: doing so creates a Present->3rdParty->Present
+		// recursion cycle after Alt-Tab/minimize (where Present pauses for >2s), leaving a permanent
+		// black screen on restore!
+		if (entry->knownChainedPresent == (Present_t)curPresent) {
+			entry->missedShowRaster = 0;
+			entry->lastSeenCalls = entry->lastPresentCalls;
+			return;
+		}
+		if (entry->lastPresentCalls != entry->lastSeenCalls) {
+			entry->knownChainedPresent = (Present_t)curPresent;
+			entry->lastSeenCalls = entry->lastPresentCalls;
+			entry->missedShowRaster = 0;
+			return;
+		}
+		if (g_window && (IsIconic(g_window) || GetForegroundWindow() != g_window)) {
+			entry->missedShowRaster = 0;
+			return;
+		}
+		// Only re-hook if 120+ consecutive visible foreground frames passed through RwCameraShowRaster
+		// without a single call reaching hkPresentOuter (meaning the 3rd-party hook genuinely bypassed us).
+		if (++entry->missedShowRaster >= 120u) {
+			entry->missedShowRaster = 0;
 			entry->origPresent = (Present_t)curPresent;
 			if (PatchVtableSlot(&curVt[kVtPresent], (void *)hkPresentOuter))
-				Log("Menu: Present re-hooked after stalled third-party hook (vt %p)", curVt);
+				Log("Menu: Present re-hooked after bypassed third-party hook (vt %p)", curVt);
 		}
 	}
 }
