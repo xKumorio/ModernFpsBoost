@@ -1054,12 +1054,39 @@ static bool IsDInput8BaseName(const LdrUnicodeString *name)
 	return true;
 }
 
+static const wchar_t *FindConflictingPollingMod()
+{
+	static const wchar_t *const kMods[] = {
+		L"HighPollingRateFix.asi",
+		L"HighPollingRateFix_by_SR_team.asi",
+		L"RawInput.asi",
+		L"RawInputMouse.asi",
+		L"MouseFixRawInput.asi",
+	};
+	for (const wchar_t *m : kMods) {
+		if (GetModuleHandleW(m))
+			return m;
+	}
+	return nullptr;
+}
+
+static bool IsDirectInput8CreateAlreadyHooked(void *fnAddr)
+{
+	if (!fnAddr) return false;
+	BYTE b[2] = {};
+	if (!SafeReadBytes(fnAddr, b, 2)) return false;
+	if (b[0] == 0xE9 || b[0] == 0xEB) return true;
+	if (b[0] == 0xFF && b[1] == 0x25) return true;
+	return false;
+}
+
 static VOID CALLBACK OnDllNotify(ULONG reason, const LdrDllLoadedData *data, PVOID)
 {
 	if (reason != kLdrDllLoaded || !data || !data->DllBase) return;
 	if (!IsDInput8BaseName(data->BaseDllName)) return;
+	if (FindConflictingPollingMod()) return;
 	void *fn = (void *)GetProcAddress((HMODULE)data->DllBase, "DirectInput8Create");
-	if (fn)
+	if (fn && !IsDirectInput8CreateAlreadyHooked(fn))
 		TryHotpatchDInput8Export(fn, true);
 }
 
@@ -1090,6 +1117,8 @@ static HRESULT WINAPI hkDirectInput8Create(HINSTANCE hinst, DWORD dwVersion, REF
 
 	if (FAILED(hr) || !ppvOut || !*ppvOut || punkOuter != nullptr)
 		return hr;
+	if (FindConflictingPollingMod())
+		return hr;
 
 	if (IsEqualIID(riidltf, kIidDirectInput8A)) {
 		auto *w = new (std::nothrow) RawDirectInput8<IDirectInput8A, IDirectInputDevice8A>(static_cast<IDirectInput8A *>(*ppvOut));
@@ -1105,8 +1134,35 @@ static void Load(const Ini &) {}
 
 static void Apply()
 {
+	if (const wchar_t *conflict = FindConflictingPollingMod()) {
+		char nameA[128] = {};
+		WideCharToMultiByte(CP_UTF8, 0, conflict, -1, nameA, (int)sizeof(nameA), nullptr, nullptr);
+		Log("HighPollingMouseFix: skipped (conflicting mod %s already loaded)", nameA);
+		return;
+	}
+
+	// Check if dinput8!DirectInput8Create is already detoured by another mod (e.g. external polling fix).
+	HMODULE hmDInput = nullptr;
+	wchar_t sysPath[MAX_PATH] = {};
+	UINT sysLen = GetSystemDirectoryW(sysPath, MAX_PATH);
+	if (sysLen > 0 && sysLen + 14 < MAX_PATH) {
+		lstrcatW(sysPath, L"\\dinput8.dll");
+		hmDInput = GetModuleHandleW(sysPath);
+	}
+	if (!hmDInput)
+		hmDInput = GetModuleHandleW(L"dinput8.dll");
+	void *dinputFn = hmDInput ? (void *)GetProcAddress(hmDInput, "DirectInput8Create") : nullptr;
+	if (IsDirectInput8CreateAlreadyHooked(dinputFn)) {
+		Log("HighPollingMouseFix: skipped (dinput8!DirectInput8Create already hooked by another plugin)");
+		return;
+	}
+
 	void *cur = nullptr;
 	if (SafeReadBytes((const void *)kDelayIatDirectInput8Create, &cur, 4) && cur) {
+		if (cur != (void *)kDelayThunkDirectInput8Create && cur != dinputFn) {
+			Log("HighPollingMouseFix: skipped (DirectInput8Create delay-IAT already hooked at %p)", cur);
+			return;
+		}
 		// Safe inside DllMain: only patches GTA:SA's delay-load IAT slot (no LoadLibrary under loader lock).
 		void *hook = (void *)&hkDirectInput8Create;
 		if (cur != (void *)kDelayThunkDirectInput8Create)
@@ -1117,18 +1173,7 @@ static void Apply()
 	// Hotpatch system dinput8.dll immediately if already mapped (e.g. dinput8 ASI loader or earlier plugin),
 	// and register an LdrDllNotification so any later load (SilentPatchSA.asi, SAMPFUNCS, samp.dll, etc.)
 	// is hotpatched synchronously before DirectInput8Create can ever be called.
-	bool hotNow = false;
-	wchar_t sysPath[MAX_PATH] = {};
-	UINT sysLen = GetSystemDirectoryW(sysPath, MAX_PATH);
-	if (sysLen > 0 && sysLen + 14 < MAX_PATH) {
-		lstrcatW(sysPath, L"\\dinput8.dll");
-		if (HMODULE hmSys = GetModuleHandleW(sysPath))
-			hotNow = TryHotpatchDInput8Export((void *)GetProcAddress(hmSys, "DirectInput8Create"), false);
-	}
-	if (!hotNow) {
-		if (HMODULE hm = GetModuleHandleW(L"dinput8.dll"))
-			hotNow = TryHotpatchDInput8Export((void *)GetProcAddress(hm, "DirectInput8Create"), false);
-	}
+	bool hotNow = dinputFn ? TryHotpatchDInput8Export(dinputFn, false) : false;
 
 	bool ldrOk = false;
 	if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
