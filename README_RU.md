@@ -30,7 +30,7 @@
   * Коллизии лучей, сфер, треугольников, боксов и отрезков на SSE2 (`ColTriSSE`, `ColBoxSSE`, `ColLinesSSE`, `ColPlaneCache`)
   * Матрицы RenderWare и `CMatrix`, фрустум камеры, скиннинг и скелетная анимация на SSE2 (`MatrixSSE`, `CMatrixSSE`, `FrustumSSE`, `AnimMathSSE`, `AnimBlendSSE`, `FrameSyncFast`, `SkinMatrixSSE`)
   * Математика частиц `Fx_c`, `atan2`, `floor/ceil` (SSE4.1), `(int)float` (SSE3), `stricmp` (`FxParticlesSSE`, `FastAtan2SSE`, `FloorSSE4`, `FtolSSE3`, `FastStricmpSSE`)
-  * Отключение программного CPU-occlusion 2004 года (`OcclusionOff`), расширенный пул ОЗУ стриминга до 3.5 ГБ с авто-проверкой LAA (`StreamMemBoost`), бюджет распаковки (`StreamBudget`), O(1) поиск моделей и TXD с поддержкой FLA (`ModelNameLookup`, `TxdNameLookup`), отключение отладочных QPC-таймеров Rockstar (`DebugTimerOff`)
+  * Отключение программного CPU-occlusion 2004 года (`OcclusionOff`), расширенный пул ОЗУ стриминга до 3.5 ГБ с авто-проверкой LAA (`StreamMemBoost`), O(1) поиск моделей и TXD с поддержкой FLA (`ModelNameLookup`, `TxdNameLookup`), отключение отладочных QPC-таймеров Rockstar (`DebugTimerOff`)
   * Умный опрос очереди сообщений Windows с мгновенным пробуждением по `GetInputState` (`MessagePumpFix`), троттлинг `SetCursorPos` (`CursorCenterFix`), батчинг радара (`RadarBatch`), кеш отражений машин (`EnvMapCache`), LOD машин и дальность прорисовки (`VehicleLod`, `DrawDistance`, `PedDrawDistance`)
 * **SA-MP (все 6 версий: 0.3.7 R1–R5 и 0.3.DL-R1):**
   * Кеширование текста `ID3DXFont::DrawText` и шрифтов материалов (`TextCache`, `MaterialFontCache`)

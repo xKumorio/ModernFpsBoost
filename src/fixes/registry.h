@@ -13,7 +13,6 @@ extern Fix g_fixRefPool;
 extern Fix g_fixPedDrawDistance;
 extern Fix g_fixVehicleLod;
 extern Fix g_fixDrawDistance;
-extern Fix g_fixStreamBudget;
 extern Fix g_fixModelNameLookup;
 extern Fix g_fixTxdNameLookup;
 extern Fix g_fixDebugTimerOff;

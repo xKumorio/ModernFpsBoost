@@ -12,7 +12,6 @@ static Fix *const kFixes[] = {
 	&g_fixPedDrawDistance,
 	&g_fixVehicleLod,
 	&g_fixDrawDistance,
-	&g_fixStreamBudget,
 	&g_fixModelNameLookup,
 	&g_fixTxdNameLookup,
 	&g_fixDebugTimerOff,

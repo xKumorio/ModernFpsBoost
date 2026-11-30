@@ -307,13 +307,6 @@ static const FixEn kFixEn[] = {
 		"Before drawing each visible ped, GTA SA multiplies ~32 bone matrices (_rpD3D9SkinVertexShaderMatrixUpdate, up to 64 indirect RwMatrixMultiply calls per ped) and transposes 384 floats one-by-one into shader constants.\n\nMultiplication is inlined in SSE2 keeping the inverse matrix in XMM registers, and transposition uses _MM_TRANSPOSE4_PS. 100% identical visuals.",
 	},
 	{
-		"StreamBudget",
-		"Streaming unpack budget",
-		"no 10-15 ms hitches",
-		"Models read from disk are unpacked up to budget_kb per frame instead of all at once.",
-		"The disk reader loads up to 16 models per batch, and the game unpacks all of them in a single frame (textures, geometry, collision): 1.5-4 MB at once = 10-15 ms hitches while driving or flying.\n\nUnpacking is capped at budget_kb per frame, carrying the rest cleanly to following frames in order. Urgent loads (teleports, spawns) run as before.",
-	},
-	{
 		"StreamMemBoost",
 		"Extended streaming RAM pool",
 		"no map stutters",
@@ -514,7 +507,6 @@ static const ParamEn kParamEn[] = {
 	{ "RefPool", "max_blocks", "Max blocks" },
 	{ "RemotePedPhysics", "min_distance", "Distance, m" },
 	{ "RemoteInAir", "max_age_ms", "Cache duration, ms" },
-	{ "StreamBudget", "budget_kb", "Per frame, KB" },
 	{ "StreamMemBoost", "memory_mb", "Streaming RAM, MB" },
 	{ "VehicleLod", "lod_m", "Detailed within, m" },
 	{ "NametagLOSCache", "cache_ms", "Cache duration, ms" },

@@ -31,7 +31,7 @@ Author: [Softik Inquisitor](https://vk.ru/miurawr)
   * Ray, sphere, triangle, box, and camera line collisions rewritten in SSE2 (`ColTriSSE`, `ColBoxSSE`, `ColLinesSSE`, `ColPlaneCache`) with full `OpenSAA` / `LimitAdjuster` / `0.3.DL` compatibility
   * RenderWare & `CMatrix` math, camera frustum culling, ped skinning, and skeleton animation blending in SSE2 (`MatrixSSE`, `CMatrixSSE`, `FrustumSSE`, `AnimMathSSE`, `AnimBlendSSE`, `FrameSyncFast`, `SkinMatrixSSE`)
   * `Fx_c` particle math, `atan2`, `floor/ceil` (SSE4.1), `(int)float` (SSE3), `stricmp` (`FxParticlesSSE`, `FastAtan2SSE`, `FloorSSE4`, `FtolSSE3`, `FastStricmpSSE`)
-  * Disables legacy 2004 PS2 CPU software occlusion (`OcclusionOff`), expands streaming RAM pool up to 3.5 GB with automatic LAA check (`StreamMemBoost`), per-frame unpack budget (`StreamBudget`), O(1) model name table (`ModelNameLookup`)
+  * Disables legacy 2004 PS2 CPU software occlusion (`OcclusionOff`), expands streaming RAM pool up to 3.5 GB with automatic LAA check (`StreamMemBoost`), O(1) model name table (`ModelNameLookup`)
   * Smart Windows message pump with instant `GetInputState` wakeup (`MessagePumpFix`), `SetCursorPos` throttling (`CursorCenterFix`), batched radar rendering (`RadarBatch`), vehicle env-map cache (`EnvMapCache`), distant vehicle LODs and draw distance (`VehicleLod`, `DrawDistance`, `PedDrawDistance`)
 * **SA-MP (all 6 versions: 0.3.7 R1-R5 and 0.3.DL-R1):**
   * Bit-exact `ID3DXFont::DrawText` layout cache and material font reuse (`TextCache`, `MaterialFontCache`)
