@@ -129,6 +129,59 @@ static bool RewriteWithLanguage(const char *path, bool english)
 	return true;
 }
 
+static constexpr int kConfigVersion = 3;
+
+static void MigrateIfNeeded(const char *path)
+{
+	const int ver = GetPrivateProfileIntA("Config", "version", 0, path);
+	if (ver >= kConfigVersion) return;
+
+	if (ver < 2) {
+		// v2: disable all optimizations that alter visuals/visibility/LODs by default so users upgrading
+		// from older releases do not inherit blurry LODs, missing distant players, or altered fog/radar.
+		static const char *const kVisualOff[] = {
+			"DrawDistance",
+			"VehicleLod",
+			"PedDrawDistance",
+			"SearchLightCull",
+			"RadarBatch",
+			"SampObjectCull",
+			"EnvMapCache",
+		};
+		for (const char *sec : kVisualOff) {
+			if (GetPrivateProfileIntA(sec, "enabled", -1, path) == 1)
+				WritePrivateProfileStringA(sec, "enabled", "0", path);
+		}
+		// Clamp legacy StreamMemBoost >= 2048 MB (signed int32 overflow breaks ModLoader radar streaming).
+		const int memMb = GetPrivateProfileIntA("StreamMemBoost", "memory_mb", -1, path);
+		if (memMb >= 2048)
+			WritePrivateProfileStringA("StreamMemBoost", "memory_mb", "1024", path);
+	}
+
+	bool keyMigrated = false;
+	if (ver < 3) {
+		// v3: default menu hotkey moved from F9 (0x78 / 120) to F10 (0x79 / 121).
+		char keyBuf[32] = {};
+		GetPrivateProfileStringA("Menu", "key", "", keyBuf, sizeof(keyBuf), path);
+		std::string keyStr = Trim(keyBuf, strlen(keyBuf));
+		const int keyVal = GetPrivateProfileIntA("Menu", "key", -1, path);
+		if (keyVal == VK_F9 || !_stricmp(keyStr.c_str(), "F9")) {
+			char kbuf[16];
+			sprintf_s(kbuf, "%d", VK_F10);
+			WritePrivateProfileStringA("Menu", "key", kbuf, path);
+			keyMigrated = true;
+		}
+	}
+
+	char vbuf[16];
+	sprintf_s(vbuf, "%d", kConfigVersion);
+	WritePrivateProfileStringA("Config", "version", vbuf, path);
+	Log("Ini: migrated config v%d -> v%d%s%s",
+	    ver, kConfigVersion,
+	    ver < 2 ? " (visual-altering options reset to OFF)" : "",
+	    keyMigrated ? " (menu key F9 -> F10)" : "");
+}
+
 void Ini::Open()
 {
 	sprintf_s(path_, "%s\\" PLUGIN_NAME ".ini", g_dir);
@@ -157,6 +210,7 @@ void Ini::Open()
 		if (RewriteWithLanguage(path_, wantEnglish))
 			Log("Ini: rewritten in %s (settings preserved)", wantEnglish ? "English" : "Russian");
 	}
+	MigrateIfNeeded(path_);
 }
 
 bool Ini::SetLanguage(bool english) const

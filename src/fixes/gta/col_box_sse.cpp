@@ -99,6 +99,23 @@ static inline void FastSinCos(float a, float &s, float &c)
 	}
 }
 
+static inline bool IsValidPtr(const void *p)
+{
+	const uintptr_t v = (uintptr_t)p;
+	return v >= 0x10000u && v < 0xFFFE0000u;
+}
+
+static inline int LiveModelCount(const BYTE *const *ptrs)
+{
+	if (ptrs == (const BYTE *const *)kModelInfoPtrs) return 20000;
+	if (*(const BYTE *)0x4C5956 == 0x81 && *(const BYTE *)0x4C5957 == 0xF9) {
+		int32_t cnt = 0;
+		memcpy(&cnt, (const void *)0x4C5958, 4);
+		if (cnt >= 1000 && cnt <= 524288) return cnt;
+	}
+	return 65535;
+}
+
 static inline bool BoundSphereWorld(const BYTE *ent, __m128 &outCenter, float &outRadius)
 {
 	// Read live ms_modelInfoPtrs pointer & sign-extension opcode from 0x5343F6/0x5343FD so
@@ -107,18 +124,18 @@ static inline bool BoundSphereWorld(const BYTE *ent, __m128 &outCenter, float &o
 	const int modelId = (*(const BYTE *)0x5343F7 == 0xB7)
 		? (int)*(const uint16_t *)(ent + 0x22)
 		: (int)*(const int16_t *)(ent + 0x22);
-	if (!ptrs || modelId < 0) return false;
-	if (ptrs == (const BYTE *const *)kModelInfoPtrs && modelId >= 20000) return false;
+	if (!IsValidPtr(ptrs) || modelId < 0 || modelId == 0xFFFF || modelId >= LiveModelCount(ptrs))
+		return false;
 	const BYTE *mi = ptrs[modelId];
-	if (!mi) return false;
+	if (!IsValidPtr(mi)) return false;
 	const BYTE *col = *(const BYTE *const *)(mi + 0x14);
-	if (!col) return false;
+	if (!IsValidPtr(col)) return false;
 	// CColModel::m_boundSphere at col+0x18: { cx, cy, cz, radius }
 	const float *bs = (const float *)(col + 0x18);
 	outRadius = bs[3];
 
 	const CMatrix *m = *(const CMatrix *const *)(ent + 0x14);
-	if (m) {
+	if (IsValidPtr(m)) {
 		outCenter = _mm_add_ps(
 			_mm_add_ps(_mm_mul_ps(_mm_set1_ps(bs[0]), _mm_loadu_ps(&m->rx)),
 			           _mm_mul_ps(_mm_set1_ps(bs[1]), _mm_loadu_ps(&m->ux))),

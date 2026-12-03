@@ -20,12 +20,13 @@ static const DWORD kRsGlobalPsPtr   = 0xC17054; // RsGlobal.ps -> offset 0 is HW
 
 static BOOL(WINAPI *oPeekMessageA)(LPMSG, HWND, UINT, UINT, UINT);
 
-static int g_intervalMs = 3;
+static int g_intervalMs = 2;
 static LONGLONG g_freq;
 static LONGLONG g_lastPump;
 static LONGLONG g_lastRawInput;
 static LONGLONG g_burstStart;
 static int g_burstMsgs;
+static UINT g_lastBurstMsg;
 static bool g_draining;
 static unsigned g_calls, g_skipped;
 
@@ -50,15 +51,18 @@ static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
 	g_calls++;
 
 	LARGE_INTEGER now = {};
-	// Time-bound a single while(PeekMessageA) burst to 2ms while focused in-game (even if interval_ms=0)
-	// so 4K/8K Hz message storms can never starve frame rendering for 150-370ms.
-	if (g_draining && *(int *)kForegroundApp && !*(BYTE *)kMenuActive) {
+	// Time-bound a single while(PeekMessageA) burst to 2ms ONLY during high-rate mouse/input floods
+	// (WM_MOUSEMOVE / WM_INPUT) so 4K/8K Hz mice can never starve rendering, while Alt+Enter / window
+	// resize / system message bursts always drain completely without stalling.
+	if (g_draining && (g_lastBurstMsg == WM_MOUSEMOVE || g_lastBurstMsg == WM_INPUT) &&
+	    *(int *)kForegroundApp && !*(BYTE *)kMenuActive) {
 		if (++g_burstMsgs >= 8) {
 			QueryPerformanceCounter(&now);
 			if (g_burstStart != 0 && (now.QuadPart - g_burstStart) >= (g_freq / 500)) {
 				g_draining = false;
 				g_burstMsgs = 0;
 				g_burstStart = 0;
+				g_lastBurstMsg = 0;
 				g_lastPump = 0; // resume draining immediately on the very next frame
 				return FALSE;
 			}
@@ -80,6 +84,7 @@ static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
 		BOOL res = oPeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
 		g_draining = (res != FALSE);
 		if (res) {
+			g_lastBurstMsg = lpMsg ? lpMsg->message : 0;
 			if (!wasDraining) {
 				if (!now.QuadPart) QueryPerformanceCounter(&now);
 				g_burstStart = now.QuadPart;
@@ -92,6 +97,7 @@ static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
 		} else {
 			g_burstMsgs = 0;
 			g_burstStart = 0;
+			g_lastBurstMsg = 0;
 			if (!now.QuadPart) QueryPerformanceCounter(&now);
 			g_lastPump = now.QuadPart;
 		}
@@ -108,6 +114,7 @@ static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
 	BOOL res = oPeekMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
 	g_draining = (res != FALSE);
 	if (res) {
+		g_lastBurstMsg = lpMsg ? lpMsg->message : 0;
 		g_burstStart = now.QuadPart;
 		g_burstMsgs = 1;
 		if (lpMsg && lpMsg->message == WM_INPUT)
@@ -115,6 +122,7 @@ static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
 	} else {
 		g_burstMsgs = 0;
 		g_burstStart = 0;
+		g_lastBurstMsg = 0;
 		g_lastPump = now.QuadPart;
 	}
 	return res;
@@ -122,7 +130,7 @@ static BOOL WINAPI hkPeekMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UI
 
 static void Load(const Ini &ini)
 {
-	g_intervalMs = ini.Int("MessagePumpFix", "interval_ms", 3);
+	g_intervalMs = ini.Int("MessagePumpFix", "interval_ms", 2);
 	if (g_intervalMs < 0) g_intervalMs = 0;
 	if (g_intervalMs > 8) g_intervalMs = 8;
 }

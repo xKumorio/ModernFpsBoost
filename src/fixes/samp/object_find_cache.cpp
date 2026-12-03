@@ -15,9 +15,18 @@ struct ObjFindSlot { BYTE *pool; DWORD ent; int idx, largest; DWORD time; BYTE g
 static ObjFindSlot g_objFind[2048];
 static unsigned g_objFindCalls, g_objFindHits;
 
+static inline bool IsValidPtr(const void *p)
+{
+	const uintptr_t v = (uintptr_t)p;
+	return v >= 0x10000u && v < 0xFFFE0000u;
+}
+
 static DWORD __fastcall hkObjFind(BYTE *pool, void *, DWORD ent)
 {
+	if (!IsValidPtr(pool)) return 0;
 	int largest = *(int *)pool;
+	if (largest <= 0) return 0;
+	if (largest > 2000) largest = 2000;
 	BYTE *const *objs = (BYTE *const *)(pool + g_sl.objPoolObjs); // [1..largest], as the original scans
 	g_objFindCalls++;
 	ObjFindSlot &s = g_objFind[((ent >> 3) ^ ((DWORD)pool >> 6) ^ (ent >> 14)) & 2047];
@@ -27,7 +36,7 @@ static DWORD __fastcall hkObjFind(BYTE *pool, void *, DWORD ent)
 		if (!s.neg) {
 			if (s.idx >= 1 && s.idx <= largest) {
 				BYTE *o = objs[s.idx];
-				if (o && *(DWORD *)(o + 0x40) == ent) {
+				if (IsValidPtr(o) && *(DWORD *)(o + 0x40) == ent) {
 					g_objFindHits++;
 					return (DWORD)o;
 				}
@@ -39,7 +48,7 @@ static DWORD __fastcall hkObjFind(BYTE *pool, void *, DWORD ent)
 	}
 	for (int i = 1; i <= largest; i++) {
 		BYTE *o = objs[i];
-		if (o && *(DWORD *)(o + 0x40) == ent) {
+		if (IsValidPtr(o) && *(DWORD *)(o + 0x40) == ent) {
 			s = { pool, ent, i, largest, 0, gen, false };
 			return (DWORD)o;
 		}

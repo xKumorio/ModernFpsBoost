@@ -161,17 +161,33 @@ static void AuthorLink(ImVec2 p, const char *prefix, ImU32 col)
 	if (h > 0.01f) dl->AddLine(ImVec2(at.x, at.y + sz.y - 1.5f), ImVec2(at.x + sz.x, at.y + sz.y - 1.5f), Col(Alpha(pal::Text2, h * 0.6f)));
 }
 
-// text cut to width with an ellipsis (current font)
+// text cut to width with an ellipsis (current font) — single O(L) pass, zero loop allocations
 static std::string Fit(const char *text, float width)
 {
-	if (ImGui::CalcTextSize(text).x <= width) return text;
-	std::string s = text;
-	while (!s.empty()) {
-		while (!s.empty() && ((unsigned char)s.back() & 0xC0) == 0x80) s.pop_back(); // whole UTF-8 characters
-		if (!s.empty()) s.pop_back();
-		if (ImGui::CalcTextSize((s + "…").c_str()).x <= width) return s + "…";
+	if (!text || !text[0]) return std::string();
+	if (ImGui::CalcTextSize(text).x <= width) return std::string(text);
+	ImFont *font = ImGui::GetFont();
+	const float scale = ImGui::GetFontSize() / font->FontSize;
+	const float ellW = ImGui::CalcTextSize("…").x;
+	const float limit = width - ellW;
+	if (limit <= 0.0f) return std::string("…");
+
+	const char *p = text;
+	const char *best = text;
+	float x = 0.0f;
+	while (*p) {
+		unsigned int cp = 0;
+		int bytes = ImTextCharFromUtf8(&cp, p, nullptr);
+		if (bytes <= 0) break;
+		const float adv = font->GetCharAdvance((ImWchar)cp) * scale;
+		if (x + adv > limit) break;
+		x += adv;
+		p += bytes;
+		best = p;
 	}
-	return "…";
+	std::string out(text, (size_t)(best - text));
+	out += "…";
+	return out;
 }
 
 static std::wstring LowerW(const char *utf8)
@@ -322,8 +338,52 @@ static void DrawSidebar(ImVec2 a, ImVec2 b)
 		ImGui::PopFont();
 	}
 
-	DrawMonitor(ImVec2(a.x, b.y - 266), ImVec2(b.x, b.y - 34));
-	dl->AddLine(ImVec2(a.x, b.y - 34.5f), ImVec2(b.x, b.y - 34.5f), Col(pal::Line));
+	DrawMonitor(ImVec2(a.x, b.y - 304), ImVec2(b.x, b.y - 72));
+	dl->AddLine(ImVec2(a.x, b.y - 72.5f), ImVec2(b.x, b.y - 72.5f), Col(pal::Line));
+
+	// Compact author links row: Telegram (primary) + Discord (bug reports & discussion)
+	{
+		const float lx = a.x + 12.0f;
+		const float ly = b.y - 62.0f;
+		const float gap = 6.0f;
+		const float totalW = (b.x - a.x) - 24.0f;
+		const float btnW = floorf((totalW - gap) * 0.5f);
+		const float btnH = 26.0f;
+
+		auto linkBtn = [&](const char *id, ImVec2 p, float w, const char *label, const char *url, const char *tip, bool primary) {
+			ImGui::SetCursorScreenPos(p);
+			ImGui::PushID(id);
+			bool clicked = ImGui::InvisibleButton("##lnk", ImVec2(w, btnH));
+			bool hov = ImGui::IsItemHovered();
+			float h = Anim(ImGui::GetItemID(), hov ? 1.0f : 0.0f, 16.0f);
+			ImGui::PopID();
+			if (hov) {
+				ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+				ImGui::SetTooltip("%s\n%s", tip, url);
+			}
+			ImVec2 p2(p.x + w, p.y + btnH);
+			ImU32 fill = primary
+				? Mix(Alpha(pal::Accent2, 0.14f), Alpha(pal::Accent2, 0.28f), h)
+				: Mix(pal::Surface, pal::SurfaceHover, h);
+			ImU32 border = primary
+				? Mix(Alpha(pal::Accent2, 0.44f), Alpha(pal::Accent2, 0.78f), h)
+				: Mix(pal::Line, Alpha(pal::Accent2, 0.34f), h);
+			ImU32 txtCol = primary ? Mix(pal::Accent2, pal::Text, h) : Mix(pal::Text2, pal::Text, h);
+			dl->AddRectFilled(p, p2, Col(fill), 5.0f);
+			dl->AddRect(ImVec2(p.x + 0.5f, p.y + 0.5f), ImVec2(p2.x - 0.5f, p2.y - 0.5f), Col(border), 5.0f);
+			ImGui::PushFont(UiFont(g_fonts.tiny));
+			ImVec2 ts = ImGui::CalcTextSize(label);
+			dl->AddText(Snap(ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (btnH - ts.y) * 0.5f - 0.5f)), Col(txtCol), label);
+			ImGui::PopFont();
+			if (clicked) ShellExecuteA(nullptr, "open", url, nullptr, nullptr, SW_SHOWNORMAL);
+		};
+
+		linkBtn("sb_tg", Snap(ImVec2(lx, ly)), btnW, "Telegram", PLUGIN_TG_URL,
+		        UiText("Канал автора: новости и обновления", "\xD7\xF7\xD5\xDF Telegram \xC6\xB5\xB5\xC0", "Author's Telegram: news & updates"), true);
+		linkBtn("sb_dc", Snap(ImVec2(lx + btnW + gap, ly)), totalW - btnW - gap, "Discord", PLUGIN_DISCORD_URL,
+		        UiText("Нашли баг или хотите обсудить? Заходите в Discord", "Discord \xB7\xB4\xC0\xA1\xD3\xEB\xCC\xD6\xC2\xDB", "Found a bug or want to discuss? Join Discord"), false);
+	}
+
 	ImGui::PushFont(UiFont(g_fonts.tiny));
 	float cw = ImGui::CalcTextSize("by " PLUGIN_AUTHOR).x;
 	AuthorLink(ImVec2(a.x + (b.x - a.x - cw) * 0.5f, b.y - 24), "by ", pal::Text3);
@@ -396,11 +456,6 @@ static void DrawParams(Fix *f, float w)
 
 static void DrawFixRow(Fix *f, int index, float w)
 {
-	FixText text = UiFixText(f);
-	const char *gain = text.gain;
-	const char *title = text.title;
-	const char *summary = text.summary;
-	const char *details = text.details;
 	const float headH = 70.0f;
 	ImDrawList *dl = ImGui::GetWindowDrawList();
 	ImGui::PushID(index);
@@ -414,6 +469,22 @@ static void DrawFixRow(Fix *f, int index, float w)
 
 	ImVec2 p = Snap(ImGui::GetCursorScreenPos());
 	ImVec2 b(p.x + w, (float)(int)(p.y + h));
+	// Viewport culling: skip all geometry, Fit(), text measurement, and widgets for off-screen rows.
+	// Cuts per-frame menu CPU & vertex submission by ~85% (only ~7-8 visible rows are built instead of 60+).
+	const float clipMinY = dl->GetClipRectMin().y;
+	const float clipMaxY = dl->GetClipRectMax().y;
+	if (b.y < clipMinY - 16.0f || p.y > clipMaxY + 16.0f) {
+		ImGui::SetCursorScreenPos(ImVec2(p.x, b.y + 10));
+		ImGui::Dummy(ImVec2(w, 0));
+		ImGui::PopID();
+		return;
+	}
+
+	FixText text = UiFixText(f);
+	const char *gain = text.gain;
+	const char *title = text.title;
+	const char *summary = text.summary;
+	const char *details = text.details;
 	bool rowHover = ImGui::IsMouseHoveringRect(p, ImVec2(b.x, p.y + headH)) && ImGui::IsWindowHovered();
 	float hover = Anim(sid + 3, rowHover ? 1.0f : 0.0f, 14.0f);
 	Surface(dl, p, b, 8.0f, Mix(pal::Surface, pal::SurfaceHover, ImMax(hover, t)), Mix(pal::Line, Alpha(pal::Accent2, 0.36f), ImMax(hover * 0.7f, t)));
@@ -544,20 +615,26 @@ static void DrawFixesPage()
 	ImGui::PopStyleVar();
 	float w = (float)(int)(ImGui::GetContentRegionAvail().x - 12);
 	int shown = 0;
-	std::vector<int> order(n);
-	for (int i = 0; i < n; i++) order[i] = i;
-	std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return FixRank(fixes[a]) < FixRank(fixes[b]); });
-	for (int i : order) {
+	static std::vector<int> s_order;
+	if ((int)s_order.size() != n) {
+		s_order.resize(n);
+		for (int i = 0; i < n; i++) s_order[i] = i;
+		std::stable_sort(s_order.begin(), s_order.end(), [&](int a, int b) { return FixRank(fixes[a]) < FixRank(fixes[b]); });
+	}
+	const bool hasSearch = !needle.empty();
+	for (int i : s_order) {
 		Fix *f = fixes[i];
 		if (!IsVisibleFix(f) || (g_group != GROUP_ALL && GroupOf(f) != g_group)) continue;
-		FixText text = UiFixText(f);
-		bool match = Matches(text.title, needle) || Matches(text.gain, needle) || Matches(text.summary, needle) ||
-		             Matches(text.details, needle) || Matches(f->section, needle);
-		for (int p = 0; !match && p < f->paramCount; p++) {
-			const Param &pr = f->params[p];
-			match = Matches(UiParamLabel(f, pr), needle) || Matches(pr.key, needle);
+		if (hasSearch) {
+			FixText text = UiFixText(f);
+			bool match = Matches(text.title, needle) || Matches(text.gain, needle) || Matches(text.summary, needle) ||
+			             Matches(text.details, needle) || Matches(f->section, needle);
+			for (int p = 0; !match && p < f->paramCount; p++) {
+				const Param &pr = f->params[p];
+				match = Matches(UiParamLabel(f, pr), needle) || Matches(pr.key, needle);
+			}
+			if (!match) continue;
 		}
-		if (!match) continue;
 		DrawFixRow(f, i, w);
 		shown++;
 	}

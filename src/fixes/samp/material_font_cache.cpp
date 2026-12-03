@@ -44,6 +44,14 @@ void MaterialFontCachePurge()
 	g_matFontN = 0;
 }
 
+bool MaterialFontCacheContains(void *font)
+{
+	if (!font || !g_matFontN) return false;
+	for (int i = 0; i < g_matFontN; i++)
+		if (g_matFonts[i].font == font) return true;
+	return false;
+}
+
 static HRESULT __stdcall hkMatCreateFont(void *dev, int h, UINT w, UINT weight, UINT mips, BOOL italic, DWORD cs, DWORD op, DWORD q, DWORD pf, const char *face, void **out)
 {
 	if (!face || strlen(face) >= sizeof(MatFont::face) || GetCurrentThreadId() != g_mainThread)

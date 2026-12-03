@@ -53,23 +53,39 @@ jobs:
           $tag = "${{ github.ref_name }}"
           $sha = "${{ github.sha }}"
           $hash = "${{ steps.hash.outputs.sha256 }}"
+          $size = "${{ steps.hash.outputs.size }}"
           $runUrl = "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           $file = "build\ModernFpsBoost.asi"
           $bt = [char]96
-          $lines = @(
-            "**ModernFpsBoost $tag**: оптимизация FPS для GTA:SA 1.0 US и SA-MP ${bt}0.3.7 R1 / R2 / R3-1 / R4 / R5-1 / 0.3.DL-R1${bt}."
-            ""
-            "### Установка"
-            "1. Скачайте ${bt}ModernFpsBoost.asi${bt}."
-            "2. Положите файл в корень папки с GTA:SA (рядом с ${bt}gta_sa.exe${bt})."
-            "3. Меню настроек и профайлеров открывается в игре по клавише **F9**."
-            ""
-            "### Проверка сборки из исходников"
-            "- **Commit:** ${bt}$sha${bt}"
-            "- **GitHub Actions Run:** $runUrl"
-            "- **SHA-256:** ${bt}$hash${bt}"
-          )
-          [System.IO.File]::WriteAllLines("release_notes.md", $lines, [System.Text.UTF8Encoding]::new($false))
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          $customNotesPath = ".github/release-notes/$tag.md"
+          if (Test-Path $customNotesPath) {
+            $body = [System.IO.File]::ReadAllText($customNotesPath, $utf8).TrimEnd()
+            $footer = @(
+              ""
+              ""
+              "**Файл:** ${bt}ModernFpsBoost.asi${bt} ($size байт)"
+              "**SHA-256:** ${bt}$hash${bt}"
+              "**Коммит:** ${bt}$sha${bt}"
+              "**GitHub Actions Run:** $runUrl"
+            ) -join "`n"
+            [System.IO.File]::WriteAllText("release_notes.md", "$body$footer`n", $utf8)
+          } else {
+            $lines = @(
+              "**ModernFpsBoost $tag**: оптимизация FPS для GTA:SA 1.0 US и SA-MP ${bt}0.3.7 R1 / R2 / R3-1 / R4 / R5-1 / 0.3.DL-R1${bt}."
+              ""
+              "### Установка"
+              "1. Скачайте ${bt}ModernFpsBoost.asi${bt}."
+              "2. Положите файл в корень папки с GTA:SA (рядом с ${bt}gta_sa.exe${bt})."
+              "3. Меню настроек и профайлеров открывается в игре по клавише **F10**."
+              ""
+              "### Проверка сборки из исходников"
+              "- **Commit:** ${bt}$sha${bt}"
+              "- **GitHub Actions Run:** $runUrl"
+              "- **SHA-256:** ${bt}$hash${bt}"
+            )
+            [System.IO.File]::WriteAllLines("release_notes.md", $lines, $utf8)
+          }
           gh release create $tag --draft --title "ModernFpsBoost $tag" --notes-file release_notes.md --verify-tag
           gh release upload $tag $file
           gh release edit $tag --draft=false

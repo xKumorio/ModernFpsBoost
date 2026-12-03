@@ -180,7 +180,7 @@ static bool IsTargetForeground(HWND fg)
 }
 
 // True only when GTA:SA is actively polling DirectInput mouse for 3D camera control and no UI/cursor
-// (ESC pause menu, SA-MP dialog/TextDraw/scoreboard, MoonLoader ImGui/mimgui, SAMPFUNCS, F9 menu) is open.
+// (ESC pause menu, SA-MP dialog/TextDraw/scoreboard, MoonLoader ImGui/mimgui, SAMPFUNCS, F10 menu) is open.
 static bool IsPure3DGameplay()
 {
 	int fgApp = 0;
@@ -191,7 +191,7 @@ static bool IsPure3DGameplay()
 	if (!SafeReadBytes((const void *)kGtaMenuActive, &menuActive, 1) || menuActive != 0)
 		return false;
 
-	// SA-MP CGame::SetCursorMode, SAMPFUNCS, MoonLoader ImGui/mimgui, and our own F9 menu all patch
+	// SA-MP CGame::SetCursorMode, SAMPFUNCS, MoonLoader ImGui/mimgui, and our own F10 menu all patch
 	// 0x541DF5 (NOP) and/or 0x6194A0 (RET) to unlock the cursor even while the OS cursor is hidden.
 	BYTE bUpdate = 0, bMousePos = 0;
 	if (SafeReadBytes((const void *)kPadUpdateMouse, &bUpdate, 1) && bUpdate == 0x90)

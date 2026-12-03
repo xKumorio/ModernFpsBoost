@@ -11,8 +11,12 @@
 #define PLUGIN_NAME "ModernFpsBoost"
 #define PLUGIN_OLD_NAME "OptimizeFpsByInquisitorGang" // before 1.0: its ini is taken over
 #define PLUGIN_AUTHOR "Softik Inquisitor"
-#define PLUGIN_AUTHOR_URL "https://vk.ru/miurawr"
-#define PLUGIN_VERSION "1.1.10"
+#define PLUGIN_AUTHOR_URL "https://t.me/softik_inquisitor"
+#define PLUGIN_TG_URL "https://t.me/softik_inquisitor"
+#define PLUGIN_TIKTOK_URL "https://www.tiktok.com/@softik_inquisitor"
+#define PLUGIN_YOUTUBE_URL "https://www.youtube.com/@softikq"
+#define PLUGIN_DISCORD_URL "https://discord.gg/zXYwGDajBh"
+#define PLUGIN_VERSION "1.1.11"
 
 extern HMODULE g_module;   // this .asi
 extern char    g_dir[MAX_PATH]; // folder of the .asi (the game folder)

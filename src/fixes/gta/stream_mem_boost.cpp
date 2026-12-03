@@ -12,7 +12,7 @@
 static const DWORD kStreamMemAvailable = 0x8A5A80; // uint32 bytes (compared unsigned via jae at 0x40E153)
 static const DWORD kStreamMemUsed      = 0x8E4CB4; // uint32 bytes
 
-static int g_memMb = 2048;
+static int g_memMb = 1024;
 static bool g_hasLaa = false;
 
 static bool DetectLaa()
@@ -26,7 +26,10 @@ static bool DetectLaa()
 
 static int EffectiveMb()
 {
-	int maxMb = g_hasLaa ? 3584 : 1400; // leave room for exe/DLLs/DXVK/heaps; 4096 MB would overflow uint32 to 0
+	// Keep strictly below 2048 MB (0x80000000): ModLoader and parts of GTA:SA compare
+	// CStreaming::ms_memoryAvailable as a signed int32, so >= 2048 MB becomes negative and
+	// forces immediate eviction of streaming textures (such as custom ModLoader radar tiles).
+	int maxMb = g_hasLaa ? 1536 : 1024;
 	int mb = g_memMb;
 	if (mb < 64) mb = 64;
 	if (mb > maxMb) mb = maxMb;
@@ -52,9 +55,9 @@ static DWORD WINAPI EnforceThread(LPVOID)
 
 static void Load(const Ini &ini)
 {
-	g_memMb = ini.Int("StreamMemBoost", "memory_mb", 2048);
+	g_memMb = ini.Int("StreamMemBoost", "memory_mb", 1024);
 	if (g_memMb < 64) g_memMb = 64;
-	if (g_memMb > 3584) g_memMb = 3584;
+	if (g_memMb > 1536) g_memMb = 1536;
 }
 
 static void Apply()
@@ -85,7 +88,7 @@ static void Report(std::string &out, double)
 }
 
 static const Param kParams[] = {
-	{ "memory_mb", "Память стриминга, МБ", &g_memMb, nullptr, 128, 3584, true },
+	{ "memory_mb", "Память стриминга, МБ", &g_memMb, nullptr, 128, 1536, true },
 };
 
 Fix g_fixStreamMemBoost = {

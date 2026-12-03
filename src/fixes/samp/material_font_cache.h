@@ -7,3 +7,4 @@
 // [MaterialFontCache], applied by TextCache once its d3dx font hooks are in (they purge the cache).
 void MaterialFontCacheApply(BYTE *samp);
 void MaterialFontCachePurge(); // device lost / reset
+bool MaterialFontCacheContains(void *font); // true if font belongs to offscreen material-text cache

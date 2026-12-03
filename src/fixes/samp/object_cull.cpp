@@ -31,21 +31,37 @@ static inline bool IsFiniteF(float v)
 	return (b & 0x7F800000u) != 0x7F800000u;
 }
 
+static inline bool IsValidPtr(const void *p)
+{
+	const uintptr_t v = (uintptr_t)p;
+	return v >= 0x10000u && v < 0xFFFE0000u;
+}
+
+static inline int LiveModelCount(const BYTE *const *ptrs)
+{
+	if (ptrs == (const BYTE *const *)kModelInfos) return 20000;
+	if (*(const BYTE *)0x4C5956 == 0x81 && *(const BYTE *)0x4C5957 == 0xF9) {
+		int32_t cnt = 0;
+		memcpy(&cnt, (const void *)0x4C5958, 4);
+		if (cnt >= 1000 && cnt <= 524288) return cnt;
+	}
+	return 65535;
+}
+
 static bool OnScreen(BYTE *ent)
 {
 	const BYTE *const *ptrs = *(const BYTE *const *const *)0x5343FD;
 	int model = (*(const BYTE *)0x5343F7 == 0xB7) ? (int)*(const unsigned short *)(ent + 0x22) : (int)*(const short *)(ent + 0x22);
-	if (!ptrs || model < 0) return true;
-	if (ptrs == (const BYTE *const *)kModelInfos && model >= 20000) return true;
+	if (!IsValidPtr(ptrs) || model < 0 || model == 0xFFFF || model >= LiveModelCount(ptrs)) return true;
 	const BYTE *mi = ptrs[model];
-	if (!mi) return true;
+	if (!IsValidPtr(mi)) return true;
 
 	// Never cull models with 2dfx effects (streetlamps, point lights, neon glows, coronas, particles):
 	// their light/glow reaches 10-30m into the scene even when the lamp mesh itself is just off-screen.
 	if (*(const uint8_t *)(mi + 0x0D) != 0) return true;
 
 	const BYTE *col = *(const BYTE *const *)(mi + 0x14);
-	if (!col) return true;
+	if (!IsValidPtr(col)) return true;
 
 	float cx = *(const float *)(col + 0x18);
 	float cy = *(const float *)(col + 0x1C);
@@ -165,6 +181,7 @@ Fix g_fixSampObjectCull = {
 	           "рисуется так же, как перед глазами. На сервере с маппингом это ~700 объектов и ~10% кадра.\n\n"
 	           "Теперь сначала проверяется, попадает ли объект в камеру (по его сфере). Не попадает — SA-MP только "
 	           "обновляет его позицию, без отрисовки. На экране всё то же самое.",
+	.defaultOn = false,
 	.atSamp = Apply,
 	.report = Report,
 };

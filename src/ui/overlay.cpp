@@ -117,6 +117,8 @@ static void SetSingleplayerCursor(bool lock);
 // Typed characters come from ToUnicodeEx on WM_KEYDOWN, not WM_CHAR: GTA's ANSI message loop turns
 // Cyrillic into '?' when the system code page is not 1251.
 static HHOOK g_msgHook;
+static bool g_keyPollDown;
+static DWORD g_lastKeyToggleAt;
 
 static bool IsInput(UINT m)
 {
@@ -173,6 +175,8 @@ static bool MenuInput(HWND w, UINT m, WPARAM wp, LPARAM lp)
 		if ((int)wp == g_ui.key && !(lp & (1 << 29))) {
 			if (!(lp & (1 << 30))) {
 				g_open = !g_open;
+				g_lastKeyToggleAt = GetTickCount();
+				g_keyPollDown = true;
 				Log("Menu: key 0x%02X, %s", g_ui.key, g_open ? "open" : "closed");
 				if (g_imgui) ImGui::GetIO().ClearInputKeys(); // keys held across the switch are not stuck in the menu
 			}
@@ -201,7 +205,9 @@ static bool MenuInput(HWND w, UINT m, WPARAM wp, LPARAM lp)
 static LRESULT CALLBACK MsgHook(int code, WPARAM wp, LPARAM lp)
 {
 	MSG *msg = (MSG *)lp;
-	if (code == HC_ACTION && wp == PM_REMOVE && msg->hwnd == g_window && MenuInput(msg->hwnd, msg->message, msg->wParam, msg->lParam))
+	if (code == HC_ACTION && wp == PM_REMOVE && g_window &&
+	    (msg->hwnd == g_window || IsChild(g_window, msg->hwnd)) &&
+	    MenuInput(msg->hwnd, msg->message, msg->wParam, msg->lParam))
 		msg->message = WM_NULL;
 	return CallNextHookEx(g_msgHook, code, wp, lp);
 }
@@ -214,6 +220,18 @@ static void NotifyDeviceLost()
 
 static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 {
+	// Prevent rapid Alt / Alt+Enter from trapping the game window in DefWindowProc's modal menu loop
+	// (SC_KEYMENU with lp == 0 freezes rendering until Alt or Esc is pressed a second time).
+	if (m == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_KEYMENU && lp == 0)
+		return 0;
+	// Release all D3DPOOL_DEFAULT resources (ImGui state blocks, cached material fonts) BEFORE
+	// Alt+Enter / resize / display-mode transitions invoke IDirect3DDevice9::Reset(), even when a
+	// third-party D3D9 proxy bypasses our hkReset hook.
+	if (m == WM_SYSKEYDOWN && wp == VK_RETURN && (lp & (1 << 29))) {
+		if (g_outerEntry) g_outerEntry->missedShowRaster = 0;
+		if (GetCurrentThreadId() == g_mainThread)
+			NotifyDeviceLost();
+	}
 	if (m == WM_ACTIVATEAPP) {
 		if (g_outerEntry) g_outerEntry->missedShowRaster = 0;
 		if (wp == FALSE) {
@@ -222,12 +240,10 @@ static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 			if (g_imgui)
 				ImGui::GetIO().ClearInputKeys();
 		}
-	} else if ((m == WM_SIZE && wp == SIZE_MINIMIZED) || m == WM_DISPLAYCHANGE) {
+	} else if (m == WM_SIZE || m == WM_EXITSIZEMOVE || m == WM_DISPLAYCHANGE) {
 		if (g_outerEntry) g_outerEntry->missedShowRaster = 0;
 		if (GetCurrentThreadId() == g_mainThread)
 			NotifyDeviceLost();
-	} else if (m == WM_SIZE) {
-		if (g_outerEntry) g_outerEntry->missedShowRaster = 0;
 	}
 	if (g_open && !g_sampCursor && m == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
 		SetCursor(nullptr); // ImGui draws the cursor in singleplayer; avoid a duplicate OS cursor
@@ -598,6 +614,27 @@ static void OnFrame(IDirect3DDevice9 *device)
 		RenderOnLostDevice();
 		return;
 	}
+	// Edge-triggered GetAsyncKeyState fallback for the menu toggle key: catches presses even when
+	// SA-MP, CEF, SAMPFUNCS, or fullscreen DirectInput swallows WM_KEYDOWN before our WndProc/MsgHook.
+	if (!g_captureKey && g_ui.key > 0 && g_ui.key < 256 && g_window && IsWindow(g_window)) {
+		HWND fg = GetForegroundWindow();
+		if (fg == g_window || (fg && IsChild(g_window, fg))) {
+			const bool down = (GetAsyncKeyState(g_ui.key) & 0x8000) != 0;
+			const bool alt  = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+			if (down && !g_keyPollDown && !alt) {
+				DWORD now = GetTickCount();
+				if (now - g_lastKeyToggleAt >= 150u) {
+					g_open = !g_open;
+					g_lastKeyToggleAt = now;
+					Log("Menu: key 0x%02X (poll), %s", g_ui.key, g_open ? "open" : "closed");
+					if (g_imgui) ImGui::GetIO().ClearInputKeys();
+				}
+			}
+			g_keyPollDown = down;
+		} else {
+			g_keyPollDown = false;
+		}
+	}
 	g_overlayStage = "frame.cursor";
 	UpdateCursor();
 	g_overlayStage = "frame.chat";
@@ -750,14 +787,14 @@ static void GreetInChat()
 	if (!chat || !addMessage || !IsReadableRange(addMessage, 4)) return;
 	done = true;
 
-	char keyName[64] = "F9";
+	char keyName[64] = "F10";
 	if (g_ui.key >= VK_F1 && g_ui.key <= VK_F24)
 		sprintf_s(keyName, "F%d", g_ui.key - VK_F1 + 1);
 	else if (!GetKeyNameTextA(MapVirtualKeyA(g_ui.key, MAPVK_VK_TO_VSC) << 16, keyName, sizeof(keyName)))
 		sprintf_s(keyName, "0x%02X", g_ui.key);
 
 	char msg[256];
-	sprintf_s(msg, "{FF6EC7}<" PLUGIN_NAME "> {FFFFFF}by {FF6EC7}" PLUGIN_AUTHOR " {FFFFFF}loaded! Press {FF6EC7}%s {FFFFFF}to open the menu.", keyName);
+	sprintf_s(msg, "{FF6EC7}<" PLUGIN_NAME "> {FFFFFF}by {FF6EC7}" PLUGIN_AUTHOR " {FFFFFF}loaded! Press %s {CCCCCC}(tg: softik_inquisitor)", keyName);
 	((void(__thiscall *)(void *, D3DCOLOR, const char *))addMessage)(chat, 0xFFFFFFFF, msg);
 }
 
@@ -1013,7 +1050,7 @@ static HRESULT __stdcall hkPresentOuter(IDirect3DDevice9 *dev, const RECT *a, co
 	g_realSeen = false;
 	if (g_singleHook || g_useOuter) {
 		g_frameDrawn = true;
-		OnFrameSafe(g_realDevice ? g_realDevice : dev);
+		OnFrameSafe((!g_realThrashing && g_realDevice) ? g_realDevice : dev);
 	}
 	SpikePresentBegin();
 	HRESULT hr = orig(dev, a, b, w, r);
@@ -1214,7 +1251,7 @@ void SaveUiConfig()
 
 void MenuStart(const Ini &ini)
 {
-	g_ui.key = ini.Int("Menu", "key", VK_F9);
+	g_ui.key = ini.Int("Menu", "key", VK_F10);
 	g_ui.dim = ini.Int("Menu", "dim", 30);
 	g_ui.fpsOverlay = ini.Bool("Menu", "fps_overlay", false);
 	g_ui.overlayRefreshMs = ini.Int("Menu", "overlay_refresh_ms", 500);

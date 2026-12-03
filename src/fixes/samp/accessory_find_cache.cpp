@@ -12,25 +12,32 @@
 struct AccFindSlot { DWORD ent; int who, k; DWORD time; BYTE gen; bool neg; };
 static AccFindSlot g_accFind[2048];
 
+static inline bool IsValidPtr(const void *p)
+{
+	const uintptr_t v = (uintptr_t)p;
+	return v >= 0x10000u && v < 0xFFFE0000u;
+}
+
 static DWORD AccessoryAt(BYTE *ped, int k, DWORD ent)
 {
 	// CPed accessories: used flags at +0x4C, CObject* at +0x27C (the same in every version)
-	if (!ped || !*(DWORD *)(ped + 0x4C + 4 * k)) return 0;
+	if (!IsValidPtr(ped) || (unsigned)k >= 10u || !*(DWORD *)(ped + 0x4C + 4 * k)) return 0;
 	BYTE *o = *(BYTE **)(ped + 0x27C + 4 * k);
-	return o && *(DWORD *)(o + 0x40) == ent ? (DWORD)o : 0;
+	return IsValidPtr(o) && *(DWORD *)(o + 0x40) == ent ? (DWORD)o : 0;
 }
 
 // SA-MP CPlayerPed of a player (-1 = local)
 static BYTE *AccessoryPed(BYTE *pool, int who)
 {
+	if (!IsValidPtr(pool)) return nullptr;
 	if (who < 0) {
 		BYTE *local = *(BYTE **)(pool + g_sl.poolLocal);
-		return local ? *(BYTE **)(local + g_sl.localPed) : nullptr;
+		return IsValidPtr(local) ? *(BYTE **)(local + g_sl.localPed) : nullptr;
 	}
 	if (who >= kMaxPlayers || *(int *)(pool + g_sl.poolUsed + 4 * who) != 1) return nullptr;
 	BYTE *info = *(BYTE **)(pool + g_sl.poolInfo + 4 * who);
-	BYTE *remote = info ? *(BYTE **)(info + g_sl.infoRemote) : nullptr;
-	return remote ? *(BYTE **)(remote + g_sl.remotePed) : nullptr;
+	BYTE *remote = IsValidPtr(info) ? *(BYTE **)(info + g_sl.infoRemote) : nullptr;
+	return IsValidPtr(remote) ? *(BYTE **)(remote + g_sl.remotePed) : nullptr;
 }
 
 static DWORD __fastcall hkFindAccessory(BYTE *pool, void *, DWORD ent)

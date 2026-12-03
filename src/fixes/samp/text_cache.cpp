@@ -331,7 +331,7 @@ static INT CachedDrawText(Orig orig, void *font, void *sprite, const Ch *str, IN
 	int reason = 0;
 	auto passthrough = [&]() { g_bypass++; g_bypassWhy[reason]++; return orig(font, sprite, str, count, rc, fmt, color); };
 
-	if (g_broken || !str || !rc || (fmt & DT_MODIFYSTRING))
+	if (g_broken || !str || !rc || (fmt & DT_MODIFYSTRING) || MaterialFontCacheContains(font))
 		return passthrough();
 	const bool calc = (fmt & DT_CALCRECT) != 0;
 	// Without a sprite d3dx draws with its own one (CFont+0xC): Begin(D3DXSPRITE_ALPHABLEND), the glyphs,
