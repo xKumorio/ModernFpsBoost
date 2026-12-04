@@ -28,12 +28,26 @@
 
 // ---------------------------------------------------------------- [RemotePedPhysics]
 
-static const int kVtProcessCollision = 11;
+static const int   kVtProcessCollision  = 11;
+static const DWORD kProcessVerticalLine = 0x5674E0; // CWorld::ProcessVerticalLine
+static const DWORD kDnBalanceParam      = 0x8D12C0; // CCustomBuildingDNPipeline::m_fDNBalanceParam
+static const DWORD kTimeStep            = 0xB7CB5C; // CTimer::ms_fTimeStep
+static const BYTE  kColLightingDefault  = 0x48;     // COL_LIGHTING_DEFAULT (day=8, night=4)
 
 static float g_kinMinDist = 20.0f;
 static void(__thiscall *oPedProcessCollision)(void *);
 
-struct KinSlot { void *ped; DWORD frame; bool gravityOff; };
+struct KinSlot {
+	void *ped;
+	DWORD frame;
+	bool gravityOff;
+	bool lightInit;   // m_lightingFromCollision has been synced at least once in kinematic mode
+	bool hasColLight; // colLight holds a valid ground triangle lighting byte
+	bool lightOnVeh;  // last ground hit was a vehicle (re-probe periodically as the car moves)
+	BYTE colLight;    // CColPoint::m_dataB.m_lighting (low nibble = day, high = night)
+	float lightX, lightY, lightZ;
+	DWORD lightTime;
+};
 static KinSlot g_kin[1024];
 
 static KinSlot &KinFor(void *ped) { return g_kin[((DWORD)ped >> 4) & 1023]; }
@@ -42,6 +56,106 @@ static bool IsKinematicNow(void *ped)
 {
 	KinSlot &s = KinFor(ped);
 	return s.ped == ped && *(DWORD *)kFrameCounter - s.frame <= 1;
+}
+
+// Same formula as CColTriangle::CalculateLighting(light, 0.5f) in GTA:SA (returns [0.0, 0.5]).
+static inline float CalcColLighting(BYTE light)
+{
+	float fDay   = (float)(light & 0x0F) * (0.5f / 15.0f);
+	float fNight = (float)(light >> 4)   * (0.5f / 15.0f);
+	float dn = *(const float *)kDnBalanceParam;
+	return fDay * (1.0f - dn) + fNight * dn;
+}
+
+// CPhysical::CPhysical() initializes m_lightingFromCollision (+0x12C) to 1.0f (double the max valid
+// ground lighting of 0.5f). Normally CPed::ProcessEntityCollision updates it from the ground leg line;
+// skipping ProcessCollision for remote peds beyond min_distance would leave newly streamed-in distant
+// peds stuck at 1.0f (bright/glowing) until you walk within min_distance. Sample the ground lighting
+// byte lazily with a single-sector vertical line (on spawn, every 1.5 m of movement, or periodically)
+// and track day/night balance every frame from the cached byte without any raycast.
+static void UpdateKinematicLighting(BYTE *p, KinSlot &s, const float *pos)
+{
+	// Inside a vehicle, CPed::PreRender already copies m_pMyVehicle->m_lightingFromCollision.
+	if (*(const DWORD *)(p + 0x46C) & 0x100u) { // CPedFlags::bInVehicle
+		s.lightInit = false;
+		s.hasColLight = false;
+		s.lightOnVeh = false;
+		return;
+	}
+	if (!isfinite(pos[0]) || !isfinite(pos[1]) || !isfinite(pos[2]))
+		return;
+
+	float &curLight = *(float *)(p + 0x12C); // CPhysical::m_lightingFromCollision
+	bool uninitLight = curLight > 0.55f;     // constructor default 1.0f (or recycled ped slot)
+	DWORD now = TimeMs();
+
+	float ldx = pos[0] - s.lightX;
+	float ldy = pos[1] - s.lightY;
+	float ldz = pos[2] - s.lightZ;
+	DWORD refreshMs = (!s.hasColLight || s.lightOnVeh)
+		? 250u
+		: (2000u + ((((DWORD)p >> 4) & 31u) * 32u));
+
+	bool needProbe = !s.lightInit || uninitLight
+		|| (ldx * ldx + ldy * ldy + ldz * ldz >= 2.25f)
+		|| (now - s.lightTime >= refreshMs);
+
+	float rate = 0.1f * *(const float *)kTimeStep; // PLAYER_LIGHTING_CHANGE_RATE * CTimer::ms_fTimeStep
+	if (rate > 1.0f) rate = 1.0f;
+	else if (rate < 0.0f) rate = 0.0f;
+
+	if (needProbe) {
+		typedef bool(__cdecl *ProcessVerticalLineFn)(
+			const float *vecStart, float zEnd, void *colPoint, void **refEntityPtr,
+			bool bCheckBuildings, bool bCheckVehicles, bool bCheckPeds, bool bCheckObjects,
+			bool bCheckDummies, bool bSeeThroughStuff, void *pStoredPoly);
+
+		float start[3] = { pos[0], pos[1], pos[2] + 0.25f };
+		BYTE colPoint[0x2C];
+		void *hitEntity = nullptr;
+		bool hit = ((ProcessVerticalLineFn)kProcessVerticalLine)(
+			start, pos[2] - 5.0f, colPoint, &hitEntity,
+			true, true, false, true, false, false, nullptr);
+
+		s.lightX = pos[0];
+		s.lightY = pos[1];
+		s.lightZ = pos[2];
+		s.lightTime = now;
+
+		if (hit && hitEntity) {
+			if ((*(const BYTE *)((const BYTE *)hitEntity + 0x36) & 7u) == 2u) { // ENTITY_TYPE_VEHICLE
+				float target = *(const float *)((const BYTE *)hitEntity + 0x12C);
+				s.hasColLight = false;
+				s.lightOnVeh = true;
+				if (!s.lightInit || uninitLight) {
+					curLight = target;
+					s.lightInit = true;
+				} else {
+					curLight = rate * target + (1.0f - rate) * curLight;
+				}
+				return;
+			}
+			s.colLight = colPoint[0x25]; // CColPoint::m_dataB.m_lighting
+			s.hasColLight = true;
+			s.lightOnVeh = false;
+			if (!s.lightInit || uninitLight) {
+				curLight = CalcColLighting(s.colLight);
+				s.lightInit = true;
+				return;
+			}
+		} else {
+			s.hasColLight = false;
+			s.lightOnVeh = false;
+			if (uninitLight)
+				curLight = CalcColLighting(kColLightingDefault);
+			return;
+		}
+	}
+
+	if (s.hasColLight) {
+		float target = CalcColLighting(s.colLight);
+		curLight = rate * target + (1.0f - rate) * curLight;
+	}
 }
 
 static void __fastcall hkPedProcessCollision(void *ped, void *)
@@ -68,8 +182,19 @@ static void __fastcall hkPedProcessCollision(void *ped, void *)
 		return;
 	}
 
-	if (s.ped != ped) { s.ped = ped; s.gravityOff = false; }
-	s.frame = *(DWORD *)kFrameCounter;
+	DWORD frame = *(DWORD *)kFrameCounter;
+	if (s.ped != ped) {
+		s.ped = ped;
+		s.gravityOff = false;
+		s.lightInit = false;
+		s.hasColLight = false;
+		s.lightOnVeh = false;
+	} else if (frame - s.frame > 2) {
+		s.lightInit = false;
+		s.hasColLight = false;
+		s.lightOnVeh = false;
+	}
+	s.frame = frame;
 	if (physFlags & 0x2) { physFlags &= ~0x2u; s.gravityOff = true; }
 
 	float old[3];
@@ -85,6 +210,7 @@ static void __fastcall hkPedProcessCollision(void *ped, void *)
 	float mx = now[0] - old[0], my = now[1] - old[1], mz = now[2] - old[2];
 	*(float *)(p + 0xD4) = sqrtf(mx * mx + my * my + mz * mz);
 	((void(__thiscall *)(void *))0x542560)(ped);         // CPhysical::RemoveAndAdd
+	UpdateKinematicLighting(p, s, now);
 }
 
 static DWORD WINAPI RemotePedPhysicsThread(LPVOID)

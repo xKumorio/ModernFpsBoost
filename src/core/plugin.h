@@ -16,7 +16,7 @@
 #define PLUGIN_TIKTOK_URL "https://www.tiktok.com/@softik_inquisitor"
 #define PLUGIN_YOUTUBE_URL "https://www.youtube.com/@softikq"
 #define PLUGIN_DISCORD_URL "https://discord.gg/zXYwGDajBh"
-#define PLUGIN_VERSION "1.1.12"
+#define PLUGIN_VERSION "1.1.13"
 
 extern HMODULE g_module;   // this .asi
 extern char    g_dir[MAX_PATH]; // folder of the .asi (the game folder)

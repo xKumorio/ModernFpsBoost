@@ -300,6 +300,13 @@ static const FixEn kFixEn[] = {
 		"Area 69's main.scm has 7 tower searchlights, and the game builds every cone every frame (41 steps with trig, sqrt, and normalization, ~8 us) regardless of where you are on the map.\n\nCones are now built only when visible in the camera view. Light flares register as before so turning the camera looks identical.",
 	},
 	{
+		"StaticShadowCache",
+		"Empty static-shadow cache",
+		"up to -60% in maps",
+		"Caches lights and pickups whose static shadow hit nothing so GTA stops scanning collision triangles every frame.",
+		"CShadows::StoreStaticShadow caches successful projections in aStaticShadows[48], but never caches empty results (pFirstBunch == NULL) when objects sit on custom CObjects or the poly pool is full.\n\nEmpty projections are cached for ttl_ms ms (or until moved), and skipped immediately if RenderStaticShadows is disabled. 100% identical visuals.",
+	},
+	{
 		"SkinMatrixSSE",
 		"Ped skinning matrices on SSE2",
 		"-0.5-1% frame",

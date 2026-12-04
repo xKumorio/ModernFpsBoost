@@ -40,6 +40,7 @@ static Fix *const kFixes[] = {
 	&g_fixSkinMatrixSSE,
 	&g_fixRadarBatch,
 	&g_fixSearchLightCull,
+	&g_fixStaticShadowCache,
 
 	&g_fixNametagLosCache,
 	&g_fixObjectSkip,

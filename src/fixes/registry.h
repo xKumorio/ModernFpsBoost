@@ -59,6 +59,7 @@ extern Fix g_fixGangZoneCull;
 extern Fix g_fixSampObjectCull;
 extern Fix g_fixRadarBatch;
 extern Fix g_fixSearchLightCull;
+extern Fix g_fixStaticShadowCache;
 extern Fix g_fixSampTextMemset;
 extern Fix g_fixAccessoryFindCache;
 extern Fix g_fixTextCache;
