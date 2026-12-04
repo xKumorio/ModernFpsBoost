@@ -1,9 +1,13 @@
 # ModernFpsBoost
 
+[![Latest Release](https://img.shields.io/github/v/release/xKumorio/ModernFpsBoost?style=flat-square)](https://github.com/xKumorio/ModernFpsBoost/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/xKumorio/ModernFpsBoost/total?style=flat-square)](https://github.com/xKumorio/ModernFpsBoost/releases)
+[![Build](https://img.shields.io/github/actions/workflow/status/xKumorio/ModernFpsBoost/build.yml?branch=main&style=flat-square)](https://github.com/xKumorio/ModernFpsBoost/actions)
+
 [English](README.md) | **Русский**
 
-Глубокая оптимизация FPS для **GTA:SA 1.0 US** + **SA-MP 0.3.7 R1 / R2 / R3-1 / R4 / R5-1** и **0.3.DL-R1**.
-Каждый фикс вынесен в отдельную секцию `ModernFpsBoost.ini` (`enabled=1/0`) и управляется прямо в игре через меню **F9**.
+Глубокая оптимизация FPS для **GTA:SA 1.0 US**, **SA-MP 0.3.7 R1 / R2 / R3-1 / R4 / R5-1**, **0.3.DL-R1** и **open.mp**.
+Каждый фикс вынесен в отдельную секцию `ModernFpsBoost.ini` (`enabled=1/0`) и управляется прямо в игре через меню **F10**.
 
 Разработчик: [Softik Inquisitor](https://vk.ru/miurawr)
 
@@ -16,9 +20,9 @@
 ### Установка
 1. Поместите `ModernFpsBoost.asi` в корневую папку GTA:SA (рядом с `gta_sa.exe`).
 2. `ModernFpsBoost.ini` со всеми описаниями создастся автоматически при первом запуске.
-3. В игре нажмите **F9**, чтобы открыть меню настроек, живую статистику фиксов и встроенные профайлеры.
+3. В игре нажмите **F10**, чтобы открыть меню настроек, живую статистику фиксов и встроенные профайлеры.
 
-## Скриншоты меню (F9)
+## Скриншоты меню (F10)
 
 ![Оптимизации](docs/screen_fixes.jpg)
 ![Lua профайлер](docs/screen_lua_profiler.jpg)
@@ -42,6 +46,12 @@
 * **Совместимость со сторонними модами:**
   * Ускорение прослойки `SAMPFUNCS` (`SampfuncsDrawFast`), убран мёртвый цикл `CObject::Render` в `SilentPatchSA` (`SilentPatchObjectFix`), кеш `VirtualProtect` для `MoonLoader` и ASI-плагинов (`LuaMemProtectCache`, `AsiMemProtectCache`), фикс `Sleep(1)` в BASS (`AudioSleepFix`), отключение лога `RealSkybox` (`SkyboxLogOff`).
 
+## Встроенные профайлеры
+
+* **Lua-профайлер (`LuaProfiler`)** — нагрузка по каждому скрипту MoonLoader + построчное сэмплирование LuaJIT (1 мс) с просмотром исходного кода.
+* **Профайлер GTA и SA-MP (`SampProfiler`)** — дерево вызовов `gta_sa.exe` и `samp.dll` (inclusive/self % и вызовов/с) и профилирование опкодов.
+* **Профайлер фризов и инпут-лага (`SpikeProfiler`)** — разбор скачков времени кадра на CPU / Wait / Present, объём стриминга, page faults, стек главного потока и задержка ввода.
+
 ## Сборка из исходников
 
 Требуется Visual Studio 2022 (компонент C++ x86):
@@ -51,6 +61,13 @@ build.bat
 ```
 
 Готовый файл появится в `build\ModernFpsBoost.asi`.
+
+## Ссылки
+
+* **Нативный D3D11-рендер и графика Trilogy:** [ModernDisplay](https://github.com/xKumorio/ModernDisplay) — D3D9->D3D11 DXGI Flip Model, NVIDIA Reflex, Hi-Z куллинг и 3D-графика (отлично работает в связке с ModernFpsBoost)
+* **Discord (баги и предложения):** https://discord.gg/zXYwGDajBh
+* **Telegram:** https://t.me/softik_inquisitor
+* **YouTube:** https://www.youtube.com/@softikq
 
 ---
 
