@@ -174,11 +174,16 @@ static bool MenuInput(HWND w, UINT m, WPARAM wp, LPARAM lp)
 		// Ignore Alt+key combos (bit 29 = KF_ALTDOWN) so NVIDIA ShadowPlay Alt+F9/Alt+F10 never toggle our menu
 		if ((int)wp == g_ui.key && !(lp & (1 << 29))) {
 			if (!(lp & (1 << 30))) {
-				g_open = !g_open;
-				g_lastKeyToggleAt = GetTickCount();
+				DWORD now = GetTickCount();
+				// Debounce against the Present() GetAsyncKeyState fallback: if poll already handled
+				// this exact keystroke milliseconds earlier, do not immediately toggle the menu back!
+				if (now - g_lastKeyToggleAt >= 150u) {
+					g_open = !g_open;
+					g_lastKeyToggleAt = now;
+					Log("Menu: key 0x%02X, %s", g_ui.key, g_open ? "open" : "closed");
+					if (g_imgui) ImGui::GetIO().ClearInputKeys(); // keys held across the switch are not stuck in the menu
+				}
 				g_keyPollDown = true;
-				Log("Menu: key 0x%02X, %s", g_ui.key, g_open ? "open" : "closed");
-				if (g_imgui) ImGui::GetIO().ClearInputKeys(); // keys held across the switch are not stuck in the menu
 			}
 			return true;
 		}
